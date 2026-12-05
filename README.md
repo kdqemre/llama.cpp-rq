@@ -1,6 +1,9 @@
+
 # RQ — Rotated Quantization for llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+
+<img width="2160" height="864" alt="image(1)" src="https://github.com/user-attachments/assets/7020be39-08c7-467e-9772-dfb4822ceeb2" />
 
 | type | ggml ftype | block layout | nominal | measured @ Qwen3.8-27B |
 |---|---:|---|---:|---:|
