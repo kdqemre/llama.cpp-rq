@@ -622,6 +622,12 @@ int llama_quantize(int argc, char ** argv) {
             fprintf(stderr, "%s: invalid nthread '%s' (%s)\n", __func__, argv[arg_idx], e.what());
             return 1;
         }
+        arg_idx++;
+    }
+
+    if (arg_idx < argc) {
+        fprintf(stderr, "%s: unexpected argument '%s' (options must precede the model path)\n", __func__, argv[arg_idx]);
+        usage(argv[0]);
     }
 
     if (!params.dry_run) {

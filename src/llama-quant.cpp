@@ -534,13 +534,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L && qs.has_tied_embeddings && category == tensor_category::TOKEN_EMBD) {
                 new_type = GGML_TYPE_RQ4;
             }
-            // RQ3_K_L: elevate the (tied) token embedding to Q4_K (3-bit base + bump).
+            // RQ3_K_L: elevate the (tied) token embedding within the rotated family (RQ3 base + RQ4 bump).
             else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L && qs.has_tied_embeddings && category == tensor_category::TOKEN_EMBD) {
-                new_type = GGML_TYPE_Q4_K;
+                new_type = GGML_TYPE_RQ4;
             }
-            // RQ2_K_L: elevate the (tied) token embedding to Q3_K (2-bit base + bump).
+            // RQ2_K_L: elevate the (tied) token embedding within the rotated family (RQ2 base + RQ3 bump).
             else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L && qs.has_tied_embeddings && category == tensor_category::TOKEN_EMBD) {
-                new_type = GGML_TYPE_Q3_K;
+                new_type = GGML_TYPE_RQ3;
             }
             else if (new_type != GGML_TYPE_Q8_0) {
                 new_type = GGML_TYPE_Q6_K;
@@ -580,13 +580,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L) {
                 new_type = GGML_TYPE_RQ4;
             }
-            // RQ3_K_L: elevate the (non-tied) token embedding to Q4_K (3-bit base + bump).
+            // RQ3_K_L: elevate the (non-tied) token embedding within the rotated family (RQ3 base + RQ4 bump).
             else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) {
-                new_type = GGML_TYPE_Q4_K;
+                new_type = GGML_TYPE_RQ4;
             }
-            // RQ2_K_L: elevate the (non-tied) token embedding to Q3_K (2-bit base + bump).
+            // RQ2_K_L: elevate the (non-tied) token embedding within the rotated family (RQ2 base + RQ3 bump).
             else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) {
-                new_type = GGML_TYPE_Q3_K;
+                new_type = GGML_TYPE_RQ3;
             }
         }
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
@@ -742,16 +742,16 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                 else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M ) new_type = GGML_TYPE_Q4_K;
                 else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L ) new_type = GGML_TYPE_Q5_K;
                 else if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L) new_type = GGML_TYPE_Q5_K;
-                else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) new_type = GGML_TYPE_Q4_K;
-                else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) new_type = GGML_TYPE_Q4_K;
+                else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) new_type = GGML_TYPE_RQ4;
+                else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) new_type = GGML_TYPE_RQ4;
                 else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M  ) new_type = GGML_TYPE_Q4_K;
             }
         } else {
             if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) new_type = GGML_TYPE_Q4_K;
             if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L) new_type = GGML_TYPE_Q5_K;
         }
-        if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) new_type = GGML_TYPE_Q4_K;
-        if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) new_type = GGML_TYPE_Q4_K;
+        if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) new_type = GGML_TYPE_RQ4;
+        if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) new_type = GGML_TYPE_RQ4;
     }
     else if (category == tensor_category::ATTENTION_QKV) {
         if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L || ftype == LLAMA_FTYPE_MOSTLY_IQ3_M) {
@@ -1239,10 +1239,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 default: break;
             }
         }
+        bool any_rq = false;
         for (const auto & kv : rq_sign_kvs) {
             if (!used[kv.slot]) {
                 continue;
             }
+            any_rq = true;
             float signs[32];
             ggml_rq_get_signs(kv.type, signs);
             char pattern[33];
@@ -1251,6 +1253,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
             pattern[32] = '\0';
             gguf_set_val_str(ctx_outs[0].get(), kv.key, pattern);
+        }
+        if (params->imatrix && any_rq) {
+            LLAMA_LOG_WARN("%s: importance matrix is ignored for RQ2/RQ3/RQ4/RQFP4 tensors (no rotated-domain weighting)\n", __func__);
         }
     }
 

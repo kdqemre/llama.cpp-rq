@@ -94,7 +94,9 @@ llama-quantize model-f16.gguf model-rq3.gguf RQ3_K_L 8
 llama-quantize model-f16.gguf model-rq4.gguf RQ4_K_L 8
 ```
 
-Each `_K_L` recipe mirrors the matching K-quant Large mixture — the bulk (FFN gate/up, SSM paths, small projections) gets the rotated low-bit type; sensitive tensors (attention projections, FFN-down, embeddings) are elevated to Q5_K/Q6_K.
+Each `_K_L` recipe mirrors the matching K-quant Large mixture — the bulk (FFN gate/up, SSM paths, small projections) gets the rotated low-bit type; sensitive tensors (attention projections, FFN-down) are elevated to Q5_K/Q6_K, while token embeddings and `attn_output` use the next rotated width (RQ3 from RQ2, RQ4 from RQ3) rather than switching domains.
+
+> **imatrix:** RQ2/RQ3/RQ4/RQFP4 ignore the importance matrix (no rotated-domain weighting exists yet); `--imatrix` prints a warning and leaves the RQ tensor payloads unchanged. Non-RQ tensors in the same recipe still honor it.
 
 ### Quantize — modular recipes (`--tensor-type`)
 
@@ -117,7 +119,7 @@ llama-quantize --tensor-type 'blk\.[0-9]+\.(attn_qkv|attn_v|ffn_down)\.weight=q5
                model-f16.gguf model-rq4rqmod.gguf RQ4_K_L 8
 ```
 
-> **Gotcha:** `--tensor-type` options must appear **before** the model path — the arg parser stops consuming options at the first positional, so overrides placed after the paths are silently ignored. Patterns are regexes on tensor names; type tokens are case-insensitive.
+> **Gotcha:** `--tensor-type` options must appear **before** the model path — the arg parser stops consuming options at the first positional, and overrides placed after the paths are now rejected with an error. Patterns are regexes on tensor names; type tokens are case-insensitive.
 
 ### Run it
 

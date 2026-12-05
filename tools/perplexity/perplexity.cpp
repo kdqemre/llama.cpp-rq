@@ -1886,6 +1886,16 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     if (kld.count < 100) return; // we do not wish to do statistics on so few values
 
+    if (kld.count > 0) {
+        std::vector<float> kld_tail(kld_values.begin(), kld_values.begin() + kld.count);
+        std::sort(kld_tail.begin(), kld_tail.end());
+        auto tail_pct = [&kld_tail](double p) {
+            return kld_tail[std::min(kld_tail.size() - 1, size_t(p * (kld_tail.size() - 1)))];
+        };
+        LOG("KLD tail: p99 %8.5f  p99.9 %8.5f  max %8.5f\n",
+            tail_pct(0.99), tail_pct(0.999), kld_tail.back());
+    }
+
     std::sort(kld_values.begin(), kld_values.end());
     std::sort(p_diff_values.begin(), p_diff_values.end());
 
