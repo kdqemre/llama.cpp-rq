@@ -1,6 +1,6 @@
 # RQ — Rotated Quantization for llama.cpp
 
-A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (ggml 0.19.0 base, commit `885c5bbe`) adding a family of **WHT-rotated K-quants** — RQ2, RQ3, RQ4 at 2/3/4 bits — as universal tensor types you can apply via fixed recipes or per-tensor mixes:
+![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 | type | ggml ftype | block layout | nominal | measured @ Qwen3.8-27B |
 |---|---:|---|---:|---:|
@@ -10,13 +10,24 @@ A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (ggml 0.19
 
 One idea powers all three: **before quantizing, every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform.** The rotation spreads outlier energy evenly across the sub-block, so the quantizer's error stays uniform instead of being crushed by a few extreme values.
 
----
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
+[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
+[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
+[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
+[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
 
-## Why does this repository exist?
+[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
 
 LLM weight matrices contain **outliers** — a few weights 10–100× larger than the rest. Block quantization divides its codebook by the block's range, so one outlier inflates the step size for everyone, and the ordinary values collapse onto the lowest codes. At 2 bits (4 levels) this destroys the block's information entirely.
 
-### Standard block quantization (any bit width $b$)
+## Description
+
+The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+
+The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+
+## Quick start
 
 For a block $\mathbf{w} \in \mathbb{R}^B$:
 
@@ -137,67 +148,54 @@ llama-cli -m model-rq3.gguf -ngl 99 -t 8 -n 80 --temp 0.0 \
   -p "Q: ...\nA:" -no-cnv --single-turn
 ```
 
-### NVFP4 (NVIDIA FP4 — E2M1 + E4M3 block scales)
+<table align="center">
+    <tr>
+        <td align="center" width=50%>
+            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
+            <i>VLM session with <b>llama cli</b></i>
+        </td>
+        <td align="center">
+            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
+            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
+        </td>
+    </tr>
+<table>
 
-NVFP4 is a first-class type (`NVFP4`, ggml type 40, ftype 39): 64-element blocks of
-4-bit E2M1 codes (16 values: 0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6) with one FP8 E4M3
-scale per 16-element sub-block, 4.5 bpw. On non-Blackwell GPUs (RTX 4090 etc.) it runs
-through the software-emulated int8 dp4a path; Blackwell (sm_100+) uses the native FP4
-tensor-core path.
+## Documentation
 
-```bash
-# standard recipe — every 2d/3d weight tensor -> NVFP4 (1d tensors stay f32)
-llama-quantize model-f16.gguf model-nvfp4.gguf NVFP4 8
+#### Tools
 
-# modular — mix NVFP4 with the RQ types per tensor group (same regex mechanism as the RQ formats)
-llama-quantize --tensor-type 'blk\.[0-9]+\.ffn_(gate|up)\.weight=nvfp4' \
-               --tensor-type 'blk\.[0-9]+\.attn_qkv\.weight=rq3' \
-               model-f16.gguf model-mixed.gguf RQ4_K_L 8
-```
+- [cli](tools/cli/README.md)
+- [completion](tools/completion/README.md)
+- [server](tools/server/README.md)
+- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
+- [GBNF grammars](grammars/README.md)
 
-Server — same flags as any other type; MTP works on the NVFP4 tensors too:
+#### Development
 
-```bash
-# plain greedy
-llama-server -m model-nvfp4.gguf -ngl 99 -c 8192 -t 8 -fa on \
-  --jinja --reasoning off --temp 0.0 \
-  --cache-type-k q8_0 --cache-type-v q8_0
+- [How to build](docs/build.md)
+- [Running on Docker](docs/docker.md)
+- [Build on Android](docs/android.md)
+- [Multi-GPU usage](docs/multi-gpu.md)
+- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
+- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
+- [XCFramework](docs/xcframework.md)
+- [Completions](docs/completions.md)
+- [Models](docs/models.md)
+- [Release process](docs/release.md)
 
-# MTP (models with blk.64.nextn heads): verified at Q4_K_M-MTP parity
-llama-server -m model-nvfp4.gguf ... --spec-type draft-mtp --spec-draft-n-max 3
-```
+## Contributing
 
-Measured on Qwen3.8-27B (RTX 4090, same-session A/B): 14.33 GiB, GSM8K-100
-94/100, decode 38.9 t/s vs Q4_K_M 34.2 (+13.7%) and RQ4-rqmod 32.7 (+19.0%);
-MTP decode 68.9 t/s (tied with Q4_K_M-MTP), 74.5% draft acceptance.
+- Contributors can open PRs
+- Collaborators will be invited based on contributions
+- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
+- Any help with managing issues, PRs and projects is very appreciated!
+- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
 
-### What's inside (speed & quality work)
+## Acknowledgements
 
-- **Optimized rotation-sign search** — the $D$ diagonal is not random: offline sweeps over sign patterns (70+ candidates) move wikitext PPL by up to **1.4 points**; per-category diagonals add up to another −0.85. The winning patterns are baked in as defaults, so quantization is deterministic and fast.
-- **Fused CUDA kernels for all three types** — the WHT is fused into the activation quantizer (`prep_act`, once per token); the matmuls are plain dp4a/DP4A MMA over K-quant-layout blocks (RQ4's block is byte-identical to block_q4_K, so it rides the same MMQ tiles). MMVQ/MMQ/get_rows paths verified bit-exact vs CPU (NMSE suites: CPU ~1e-6, CUDA ~1e-4).
-- **MoE verified**, MTP draft heads quantize cleanly (84.9% acceptance on RQ4_K_L), fused GLU (gate+up+SwigLU) supported, plain-greedy decode 26–35 t/s at 27B on a single RTX 4090.
-
-### Evidence (Qwen3.8-27B, 8-shot GSM8K-100, MTP-off, one harness)
-
-| scheme | bpw | size | GSM8K-100 | decode t/s |
-|---|---:|---:|---:|---:|
-| RQ2_K_L | 3.70 | 12.0 GB | 93 | 34.7 |
-| **RQ2_K_L-rqmod** | 3.70 | 12.0 GB | **98** | 32.3 |
-| Q2_K | 3.18 | 10.1 GB | 91 | 28.2 |
-| Q5_K_M | 5.72 | 18.2 GB | 98 | 29.2 |
-
-Harness: canonical 8-shot CoT primer, plain greedy (temp 0, seed 0), ctx 8192, n_predict 4096, KV q8_0, `stop=["####"]`, RTX 4090.
-
-### Build & tests
-
-```bash
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 \\
-      -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_FA=ON \\
-      -DGGML_CUDA_GRAPHS=ON -DLLAMA_BUILD_SERVER=ON
-cmake --build build -j 8
-ctest --test-dir build -R 'rq2|rq3|rq4'   # NMSE + kernel parity suites
-```
-
----
-
-Fork base: `ggml-org/llama.cpp` @ `885c5bbe` (ggml 0.19.0). RQ types are **fork-only** — stock llama.cpp refuses these GGUFs; always serve them with a build from this repository.
+- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
+- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
+- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
+- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
+- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
