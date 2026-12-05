@@ -293,6 +293,7 @@ void ggml_cuda_mul_mat_q(
         const bool rq4 = (src0->type == GGML_TYPE_RQ4);  // RQ4 WHT fused into the q8_1 quantizer (rq4_rotate)
         const bool rq3 = (src0->type == GGML_TYPE_RQ3);  // RQ3 WHT fused into the q8_1 quantizer (rq3_signs)
         const bool rq2 = (src0->type == GGML_TYPE_RQ2);  // RQ2 WHT fused into the q8_1 quantizer (rq2_signs)
+        const bool rqnv = (src0->type == GGML_TYPE_RQFP4); // RQFP4 uses the rq4 sign pattern
 
         if (use_native_fp4) {
             static constexpr size_t align_float8 = 32;
@@ -306,10 +307,10 @@ void ggml_cuda_mul_mat_q(
             }
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
-                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, rq4 || rq3 || rq2, rq3, rq2, stream);
+                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, rq4 || rq3 || rq2 || rqnv, rq3, rq2, stream);
         } else {
             quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
-                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, rq4 || rq3 || rq2, rq3, rq2, stream);
+                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, rq4 || rq3 || rq2 || rqnv, rq3, rq2, stream);
         }
         CUDA_CHECK(cudaGetLastError());
     }

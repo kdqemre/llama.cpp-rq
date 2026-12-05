@@ -6538,7 +6538,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0) {
+                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 ||
+                    src0_type == GGML_TYPE_RQ4  || src0_type == GGML_TYPE_RQ3  ||
+                    src0_type == GGML_TYPE_RQ2  || src0_type == GGML_TYPE_RQFP4) {
                     return false;
                 }
 

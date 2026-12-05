@@ -73,6 +73,17 @@ static std::vector<float> run_graph_float(ggml_backend_t backend,
     return res;
 }
 
+// Query a backend's supports_op for the graph built by build_fn (meta context, no data).
+static bool backend_supports(ggml_backend_t backend, ggml_tensor * (*build_fn)(ggml_context *)) {
+    ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    GGML_ASSERT(ctx);
+    ggml_tensor * dst = build_fn(ctx);
+    const bool ok = ggml_backend_supports_op(backend, dst);
+    ggml_free(ctx);
+    return ok;
+}
+
 static bool diff(const std::vector<float> & cpu,
                  const std::vector<float> & cuda,
                  const char * label, double tol_abs, double tol_nmse)
@@ -146,6 +157,24 @@ static ggml_tensor * build_get_rows(ggml_context * ctx) {
     ggml_tensor * out = ggml_get_rows(ctx, a, idx);
     ggml_set_name(a,   "a");
     ggml_set_name(idx, "idx");
+    return out;
+}
+
+// (f) MUL_MAT_ID prefill: src0 = rqfp4 [k, m, n_mats] (experts stacked), src1 =
+// F32 [k, 1, n_tokens], ids = I32 [1, n_tokens]. n_tokens > 8 (MMVQ MUL_MAT_ID cap
+// on turing_plus) forces the MMQ id branch where the activation rotation applies.
+struct cfg_mulmat_id { int64_t m; int64_t n_tokens; int64_t k; int64_t n_mats; };
+static cfg_mulmat_id g_mmid = { 64, 64, 256, 2 };
+
+static ggml_tensor * build_mul_mat_id(ggml_context * ctx) {
+    const cfg_mulmat_id & c = g_mmid;
+    ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_RQFP4, c.k, c.m, c.n_mats);
+    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   c.k, 1, c.n_tokens);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   1, c.n_tokens);
+    ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+    ggml_set_name(as,  "as");
+    ggml_set_name(b,   "b");
+    ggml_set_name(ids, "ids");
     return out;
 }
 
@@ -231,35 +260,62 @@ int main(void)
         ok = diff(cpu, cuda, "VECDOT mul_mat n=64 (prefill MMQ MMA)", 1.0, 5e-3) && ok;
     }
 
+    // (f) MUL_MAT_ID prefill: MMQ id branch (n_tokens=64 > turing MMVQ cap 8)
+    {
+        g_mmid = { 64, 64, 256, 2 };
+        const cfg_mulmat_id & c = g_mmid;
+        std::vector<float> f32_a;
+        auto packed = make_rqfp4(c.m * c.n_mats, c.k, 0x77AAu, f32_a);
+        std::vector<float> f32_b((size_t) c.k * c.n_tokens);
+        uint32_t s = 0x33CCu;
+        for (auto & v : f32_b) v = frand(s);
+        std::vector<int32_t> ids(c.n_tokens);
+        for (int64_t i = 0; i < c.n_tokens; ++i) ids[i] = (int32_t) (i % c.n_mats);
+        std::vector<tensor_input> in = {
+            { "as",  packed.data(), packed.size() },
+            { "b",   f32_b.data(),  f32_b.size() * sizeof(float) },
+            { "ids", ids.data(),    ids.size() * sizeof(int32_t) },
+        };
+        auto cpu  = run_graph_float(be_cpu,  build_mul_mat_id, in, "out");
+        auto cuda = run_graph_float(be_cuda, build_mul_mat_id, in, "out");
+        ok = diff(cpu, cuda, "MUL_MAT_ID n=64 prefill (MMQ id)", 2.0, 1e-2) && ok;
+    }
+
     // (d) DEQUANT via get_rows: CUDA dequantize_rqfp4 vs CPU dequantize_row_rqfp4
     {
         g_gr = { 64 * QK, 8 };
-        std::vector<float> f32_a;
-        auto packed = make_rqfp4(g_gr.nrow, g_gr.ncol, 0x5A5Au, f32_a);
-        std::vector<int32_t> idx(g_gr.nrow);
-        for (int64_t i = 0; i < g_gr.nrow; ++i) idx[i] = (int32_t) i;
-        std::vector<tensor_input> in = {
-            { "a",   packed.data(), packed.size() },
-            { "idx", idx.data(),    idx.size() * sizeof(int32_t) },
-        };
-        auto cpu  = run_graph_float(be_cpu,  build_get_rows, in, "out");
-        auto cuda = run_graph_float(be_cuda, build_get_rows, in, "out");
-        // get_rows dequant is an exact transform (no q8 re-quant): bit-tight bar.
-        ok = diff(cpu, cuda, "DEQUANT get_rows vs CPU (exact)", 2e-3, 1e-6) && ok;
-
-        // round-trip NMSE vs original FP32. Reference: 2.4e-3 on real 0.8B weights
-        // (project_memory 50.8). Synthetic U(-1,1) data is a worst case for the
-        // quant lattice (max-entropy vs bell-shaped weights): observed ~4.9e-3.
-        double num = 0.0, den = 0.0;
-        for (size_t i = 0; i < f32_a.size(); ++i) {
-            double d = (double) cuda[i] - (double) f32_a[i];
-            num += d * d; den += (double) f32_a[i] * (double) f32_a[i];
+        if (!backend_supports(be_cuda, build_get_rows)) {
+            std::printf("[%-38s] CUDA backend rejects GET_ROWS -> FAIL\n",
+                        "DEQUANT get_rows vs CPU (exact)");
+            ok = false;
+        } else {
+            std::vector<float> f32_a;
+            auto packed = make_rqfp4(g_gr.nrow, g_gr.ncol, 0x5A5Au, f32_a);
+            std::vector<int32_t> idx(g_gr.nrow);
+            for (int64_t i = 0; i < g_gr.nrow; ++i) idx[i] = (int32_t) i;
+            std::vector<tensor_input> in = {
+                { "a",   packed.data(), packed.size() },
+                { "idx", idx.data(),    idx.size() * sizeof(int32_t) },
+            };
+            auto cpu  = run_graph_float(be_cpu,  build_get_rows, in, "out");
+            auto cuda = run_graph_float(be_cuda, build_get_rows, in, "out");
+            // get_rows dequant is an exact transform (no q8 re-quant): bit-tight bar.
+            ok = diff(cpu, cuda, "DEQUANT get_rows vs CPU (exact)", 2e-3, 1e-6) && ok;
+    
+            // round-trip NMSE vs original FP32. Reference: 2.4e-3 on real 0.8B weights
+            // (project_memory 50.8). Synthetic U(-1,1) data is a worst case for the
+            // quant lattice (max-entropy vs bell-shaped weights): observed ~4.9e-3.
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < f32_a.size(); ++i) {
+                double d = (double) cuda[i] - (double) f32_a[i];
+                num += d * d; den += (double) f32_a[i] * (double) f32_a[i];
+            }
+            double nmse = den > 0.0 ? num / den : 0.0;
+            bool rt_ok = nmse <= 1e-2;
+            std::printf("[%-38s] N=%-7zu nmse=%.4e (tol %.0e) -> %s\n", "DEQUANT round-trip NMSE",
+                        f32_a.size(), nmse, 1e-2, rt_ok ? "PASS" : "FAIL");
+            ok = rt_ok && ok;
         }
-        double nmse = den > 0.0 ? num / den : 0.0;
-        bool rt_ok = nmse <= 1e-2;
-        std::printf("[%-38s] N=%-7zu nmse=%.4e (tol %.0e) -> %s\n", "DEQUANT round-trip NMSE",
-                    f32_a.size(), nmse, 1e-2, rt_ok ? "PASS" : "FAIL");
-        ok = rt_ok && ok;
     }
 
     ggml_backend_free(be_cuda);
