@@ -2946,6 +2946,12 @@ extern "C" {
     // some quantization type cannot be used without an importance matrix
     GGML_API bool ggml_quantize_requires_imatrix(enum ggml_type type);
 
+    // RQ sign masks: single source of truth shared by the CPU quantizer/dots,
+    // the CUDA per-TU device tables, and GGUF load. Patterns are 32 chars '+'/'-'.
+    // Resolution order: set (API or GGUF KV) > env RQ*_SIGNS > compiled literal.
+    GGML_API bool ggml_rq_set_signs(enum ggml_type type, const char * pattern);
+    GGML_API bool ggml_rq_get_signs(enum ggml_type type, float out[32]);
+
     // calls ggml_quantize_init internally (i.e. can allocate memory)
     GGML_API size_t ggml_quantize_chunk(
             enum ggml_type   type,

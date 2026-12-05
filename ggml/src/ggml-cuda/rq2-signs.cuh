@@ -22,8 +22,7 @@
 
 #pragma once
 
-#include <cstdlib>
-#include <cstring>
+#include "ggml.h"
 
 // Golden-ratio literal, identical byte-for-byte to RQ2_SIGNS[] in ggml-quants.c
 // (the RQ2 sign-search WINNER, == the CPU RQ2_SIGNS[] default). Used as the device symbol initializer and
@@ -39,35 +38,17 @@ static __constant__ float ggml_cuda_rq2_signs_dev[32] = {
     GGML_CUDA_RQ2_SIGNS_GOLDEN,
 };
 
-// Parse RQ2_SIGNS into `out` (32 floats, each +/-1). Default: golden literal.
-static inline void ggml_cuda_rq2_signs_parse(float out[32]) {
-    static const float golden[32] = { GGML_CUDA_RQ2_SIGNS_GOLDEN };
-    const char * env = std::getenv("RQ2_SIGNS");
-    bool ok = false;
-    if (env) {
-        std::size_t n = 0;
-        while (env[n] && n <= 32u) ++n;
-        if (n == 32u) {
-            ok = true;
-            for (int i = 0; i < 32; ++i) {
-                if      (env[i] == '+') out[i] = +1.0f;
-                else if (env[i] == '-') out[i] = -1.0f;
-                else { ok = false; break; }
-            }
-        }
-    }
-    if (!ok) std::memcpy(out, golden, sizeof(golden));
-}
 #undef GGML_CUDA_RQ2_SIGNS_GOLDEN
 
-// Idempotent host init: parse RQ2_SIGNS once, upload the 32-float pattern to
-// THIS TU's ggml_cuda_rq2_signs_dev via cudaMemcpyToSymbol. Call before the
-// first kernel launch. No-op beyond the parse + upload on subsequent calls.
+// Idempotent host init: resolve the effective RQ2 mask once via
+// ggml_rq_get_signs() (GGUF/API override > RQ2_SIGNS env > golden literal) and
+// upload it to THIS TU's ggml_cuda_rq2_signs_dev. Call before the first kernel
+// launch.
 static inline void ggml_cuda_rq2_init_signs() {
     static bool inited = false;
     if (inited) return;
     float h[32];
-    ggml_cuda_rq2_signs_parse(h);
+    ggml_rq_get_signs(GGML_TYPE_RQ2, h);
     cudaMemcpyToSymbol(ggml_cuda_rq2_signs_dev, h, sizeof(h));
     inited = true;
 }

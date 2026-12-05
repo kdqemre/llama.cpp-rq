@@ -71,7 +71,28 @@ int main(void) {
     double rel = fabs(ref - s_test) / (fabs(ref) + 1e-30);
     printf("(b) vec_dot: test=%.6f ref=%.6f relerr=%.3e  (gate < 1e-4)\n", s_test, ref, rel);
 
-    bool ok = (nmse_rt < 0.15) && (rel < 1e-4) && (expect_sz == (size_t)nbytes);
+    // (c) explicit sign-mask API: set/get, idempotence, conflict after use, malformed
+    bool c_ok = true;
+    {
+        char pat_a[33], pat_b[33];
+        for (int i = 0; i < 32; ++i) {
+            pat_a[i] = (i % 2 == 0) ? '+' : '-';
+            pat_b[i] = (i % 2 == 0) ? '-' : '+';
+        }
+        pat_a[32] = '\0';
+        pat_b[32] = '\0';
+        float out[32];
+        c_ok &= ggml_rq_set_signs(GGML_TYPE_RQ4, pat_a);
+        c_ok &= ggml_rq_get_signs(GGML_TYPE_RQ4, out);
+        for (int i = 0; i < 32; ++i) c_ok &= (out[i] == (pat_a[i] == '+' ? 1.0f : -1.0f));
+        c_ok &= ggml_rq_set_signs(GGML_TYPE_RQ4, pat_a);    // idempotent
+        c_ok &= !ggml_rq_set_signs(GGML_TYPE_RQ4, pat_b);   // conflicts after use
+        c_ok &= !ggml_rq_set_signs(GGML_TYPE_RQ4, "++");    // malformed
+        c_ok &= !ggml_rq_set_signs(GGML_TYPE_Q4_K, pat_a);  // unsupported type
+        printf("(c) sign API set/get/idempotent/conflict/malformed: %s\n", c_ok ? "PASS" : "FAIL");
+    }
+
+    bool ok = (nmse_rt < 0.15) && (rel < 1e-4) && (expect_sz == (size_t)nbytes) && c_ok;
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

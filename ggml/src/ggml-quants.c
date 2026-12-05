@@ -3,6 +3,7 @@
 
 #include "ggml-quants.h"
 #include "ggml-impl.h"
+#include "ggml-threading.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
 
@@ -5780,36 +5781,17 @@ const float RQ4_SIGNS[32] = {
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f,
 };
 
-// RQ4 sign-pattern parameterization (research sweep). The diagonal of the
-// per-32-element randomized Hadamard transform is a RUNTIME parameter via env
-// var RQ4_SIGNS = exactly 32 chars of '+'/'-' (lane-wise ±1). Default (env unset
-// or malformed): the golden-ratio literal above, byte-identical to the historical
-// compile-time constant. Parsed once per process and cached. The quantizer
-// (llama-quantize) and inference (llama-cli/perplexity) are separate processes —
-// launch both with the SAME RQ4_SIGNS so the GGUF's baked rotation matches the
-// runtime activation rotation.
-// Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq4_f32 (CPU runtime dot path)
-// also references it so the CPU dot uses the same pattern as the quantizer.
+// RQ4 sign-pattern: the effective mask is resolved once by ggml_rq_get_signs()
+// (API/GGUF override > RQ4_SIGNS env > golden literal) and cached for the hot
+// paths. Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq4_f32 (CPU runtime dot)
+// references it.
 const float * rq4_signs_ptr(void) {
     static float cached[32];
     static bool inited = false;
-    if (inited) return cached;
-    bool ok = false;
-    const char * env = getenv("RQ4_SIGNS");
-    if (env) {
-        size_t n = 0;
-        while (env[n] && n <= 32) ++n;
-        if (n == 32) {
-            ok = true;
-            for (int i = 0; i < 32; ++i) {
-                if      (env[i] == '+') cached[i] = +1.0f;
-                else if (env[i] == '-') cached[i] = -1.0f;
-                else { ok = false; break; }
-            }
-        }
+    if (!inited) {
+        ggml_rq_get_signs(GGML_TYPE_RQ4, cached);
+        inited = true;
     }
-    if (!ok) memcpy(cached, RQ4_SIGNS, sizeof(RQ4_SIGNS));
-    inited = true;
     return cached;
 }
 
@@ -6107,29 +6089,16 @@ const float RQ3_SIGNS[32] = {
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f,
 };
 
-// RQ3 sign-pattern parameterization (research sweep). Same mechanism as
-// rq4_signs_ptr: env RQ3_SIGNS = 32 chars '+'/'-'; default == golden literal.
-// Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq3_f32 references it.
+// RQ3 sign-pattern: resolved once via ggml_rq_get_signs() (override > RQ3_SIGNS
+// env > golden literal) and cached. Non-static: ggml-cpu/quants.c's
+// ggml_vec_dot_rq3_f32 references it.
 const float * rq3_signs_ptr(void) {
     static float cached[32];
     static bool inited = false;
-    if (inited) return cached;
-    bool ok = false;
-    const char * env = getenv("RQ3_SIGNS");
-    if (env) {
-        size_t n = 0;
-        while (env[n] && n <= 32) ++n;
-        if (n == 32) {
-            ok = true;
-            for (int i = 0; i < 32; ++i) {
-                if      (env[i] == '+') cached[i] = +1.0f;
-                else if (env[i] == '-') cached[i] = -1.0f;
-                else { ok = false; break; }
-            }
-        }
+    if (!inited) {
+        ggml_rq_get_signs(GGML_TYPE_RQ3, cached);
+        inited = true;
     }
-    if (!ok) memcpy(cached, RQ3_SIGNS, sizeof(RQ3_SIGNS));
-    inited = true;
     return cached;
 }
 
@@ -6301,30 +6270,117 @@ const float RQ2_SIGNS[32] = {
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f,
 };
 
-// RQ2 sign-pattern parameterization (sign-search sweep). Same mechanism as
-// rq3_signs_ptr: env RQ2_SIGNS = 32 chars '+'/'-'; default == golden literal.
-// Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq2_f32 references it.
+// RQ2 sign-pattern: resolved once via ggml_rq_get_signs() (override > RQ2_SIGNS
+// env > golden literal) and cached. Non-static: ggml-cpu/quants.c's
+// ggml_vec_dot_rq2_f32 references it.
 const float * rq2_signs_ptr(void) {
     static float cached[32];
     static bool inited = false;
-    if (inited) return cached;
-    bool ok = false;
-    const char * env = getenv("RQ2_SIGNS");
-    if (env) {
-        size_t n = 0;
-        while (env[n] && n <= 32) ++n;
-        if (n == 32) {
+    if (!inited) {
+        ggml_rq_get_signs(GGML_TYPE_RQ2, cached);
+        inited = true;
+    }
+    return cached;
+}
+
+// ---------------------------------------------------------------------------
+// Explicit RQ sign-mask API (single source of truth).
+//
+// Resolution order per slot: explicit set (API or GGUF KV) > env var (legacy
+// RQ*_SIGNS) > compiled golden literal. The first get marks the slot in_use;
+// a later set that would change an in-use mask fails instead of silently
+// diverging from weights already quantized with the previous mask.
+// ---------------------------------------------------------------------------
+struct rq_signs_slot {
+    const float * golden;
+    const char *  env_name;
+    float         override[32];
+    float         effective[32];
+    bool          override_set;
+    bool          effective_computed;
+    bool          in_use;
+};
+
+static struct rq_signs_slot rq_signs_slots[3] = {
+    { RQ2_SIGNS, "RQ2_SIGNS", { 0 }, { 0 }, false, false, false },
+    { RQ3_SIGNS, "RQ3_SIGNS", { 0 }, { 0 }, false, false, false },
+    { RQ4_SIGNS, "RQ4_SIGNS", { 0 }, { 0 }, false, false, false },
+};
+
+static struct rq_signs_slot * rq_signs_slot_for(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_RQ2:   return &rq_signs_slots[0];
+        case GGML_TYPE_RQ3:   return &rq_signs_slots[1];
+        case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQFP4: return &rq_signs_slots[2];
+        default:              return NULL;
+    }
+}
+
+static bool rq_signs_parse(const char * s, float out[32]) {
+    if (s == NULL) {
+        return false;
+    }
+    size_t n = 0;
+    while (s[n] && n <= 32) ++n;
+    if (n != 32) {
+        return false;
+    }
+    for (int i = 0; i < 32; ++i) {
+        if      (s[i] == '+') out[i] = +1.0f;
+        else if (s[i] == '-') out[i] = -1.0f;
+        else return false;
+    }
+    return true;
+}
+
+bool ggml_rq_get_signs(enum ggml_type type, float out[32]) {
+    struct rq_signs_slot * slot = rq_signs_slot_for(type);
+    if (slot == NULL || out == NULL) {
+        return false;
+    }
+    ggml_critical_section_start();
+    if (!slot->effective_computed) {
+        bool ok = false;
+        if (slot->override_set) {
+            memcpy(slot->effective, slot->override, sizeof(slot->effective));
             ok = true;
-            for (int i = 0; i < 32; ++i) {
-                if      (env[i] == '+') cached[i] = +1.0f;
-                else if (env[i] == '-') cached[i] = -1.0f;
-                else { ok = false; break; }
+        } else {
+            const char * env = getenv(slot->env_name);
+            if (env) {
+                ok = rq_signs_parse(env, slot->effective);
             }
         }
+        if (!ok) {
+            memcpy(slot->effective, slot->golden, sizeof(slot->effective));
+        }
+        slot->effective_computed = true;
     }
-    if (!ok) memcpy(cached, RQ2_SIGNS, sizeof(RQ2_SIGNS));
-    inited = true;
-    return cached;
+    slot->in_use = true;
+    memcpy(out, slot->effective, sizeof(slot->effective));
+    ggml_critical_section_end();
+    return true;
+}
+
+bool ggml_rq_set_signs(enum ggml_type type, const char * pattern) {
+    struct rq_signs_slot * slot = rq_signs_slot_for(type);
+    if (slot == NULL || pattern == NULL) {
+        return false;
+    }
+    float parsed[32];
+    if (!rq_signs_parse(pattern, parsed)) {
+        return false;
+    }
+    ggml_critical_section_start();
+    bool ok = true;
+    if (slot->effective_computed) {
+        ok = memcmp(parsed, slot->effective, sizeof(parsed)) == 0;
+    } else {
+        memcpy(slot->override, parsed, sizeof(parsed));
+        slot->override_set = true;
+    }
+    ggml_critical_section_end();
+    return ok;
 }
 
 // Forward/inverse randomized Hadamard transform -- byte-identical bodies to the

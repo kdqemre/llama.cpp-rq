@@ -24,13 +24,13 @@
 // initialized to the golden literal (byte-identical default even if the init
 // function is never called). Each TU's RQ4 host entry point calls
 // `ggml_cuda_rq4_init_signs()` once before its first kernel launch; the
-// function parses RQ4_SIGNS, uploads the parsed pattern to that TU's device
-// constant via cudaMemcpyToSymbol, and becomes a no-op on subsequent calls.
+// function resolves the effective mask through `ggml_rq_get_signs()` (GGUF/API
+// override > RQ4_SIGNS env > golden literal), uploads it to that TU's device
+// constant, and becomes a no-op on subsequent calls.
 
 #pragma once
 
-#include <cstdlib>
-#include <cstring>
+#include "ggml.h"
 
 // Golden-ratio literal, identical byte-for-byte to RQ4_SIGNS[] in
 // ggml-quants.c and to every pre-existing per-TU sign literal. Used both as the
@@ -50,38 +50,17 @@ static __constant__ float ggml_cuda_rq4_signs_dev[32] = {
     GGML_CUDA_RQ4_SIGNS_GOLDEN,
 };
 
-// Parse RQ4_SIGNS into `out` (32 floats, each ±1). Default (unset/malformed):
-// the golden literal. Centralized so every TU agrees on the format and the
-// default.
-static inline void ggml_cuda_rq4_signs_parse(float out[32]) {
-    static const float golden[32] = { GGML_CUDA_RQ4_SIGNS_GOLDEN };
-    const char * env = std::getenv("RQ4_SIGNS");
-    bool ok = false;
-    if (env) {
-        std::size_t n = 0;
-        while (env[n] && n <= 32u) ++n;
-        if (n == 32u) {
-            ok = true;
-            for (int i = 0; i < 32; ++i) {
-                if      (env[i] == '+') out[i] = +1.0f;
-                else if (env[i] == '-') out[i] = -1.0f;
-                else { ok = false; break; }
-            }
-        }
-    }
-    if (!ok) std::memcpy(out, golden, sizeof(golden));
-}
 #undef GGML_CUDA_RQ4_SIGNS_GOLDEN
 
-// Idempotent host init: parse RQ4_SIGNS once, upload the 32-float pattern to
-// THIS TU's `ggml_cuda_rq4_signs_dev` via cudaMemcpyToSymbol. Call from
-// any RQ4 host entry point before the first kernel launch. No-op on the
-// default path (env unset) beyond the parse + a byte-identical upload.
+// Idempotent host init: resolve the effective RQ4 mask once via
+// ggml_rq_get_signs() (GGUF/API override > RQ4_SIGNS env > golden literal) and
+// upload it to THIS TU's `ggml_cuda_rq4_signs_dev`. Call from every RQ4 host
+// entry point before the first kernel launch.
 static inline void ggml_cuda_rq4_init_signs() {
     static bool inited = false;
     if (inited) return;
     float h[32];
-    ggml_cuda_rq4_signs_parse(h);
+    ggml_rq_get_signs(GGML_TYPE_RQ4, h);
     cudaMemcpyToSymbol(ggml_cuda_rq4_signs_dev, h, sizeof(h));
     inited = true;
 }

@@ -1220,6 +1220,40 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
+    // Bake the effective RQ sign masks into the output so decode does not depend
+    // on the environment of the quantize process. Legacy GGUFs without these KVs
+    // keep the env/default behavior.
+    {
+        static const struct { const char * key; enum ggml_type type; int slot; } rq_sign_kvs[] = {
+            { "rq.signs.rq2", GGML_TYPE_RQ2, 0 },
+            { "rq.signs.rq3", GGML_TYPE_RQ3, 1 },
+            { "rq.signs.rq4", GGML_TYPE_RQ4, 2 },
+        };
+        bool used[3] = { false, false, false };
+        for (const auto & tm : metadata) {
+            switch (tm.target_type) {
+                case GGML_TYPE_RQ2:   used[0] = true; break;
+                case GGML_TYPE_RQ3:   used[1] = true; break;
+                case GGML_TYPE_RQ4:
+                case GGML_TYPE_RQFP4: used[2] = true; break;
+                default: break;
+            }
+        }
+        for (const auto & kv : rq_sign_kvs) {
+            if (!used[kv.slot]) {
+                continue;
+            }
+            float signs[32];
+            ggml_rq_get_signs(kv.type, signs);
+            char pattern[33];
+            for (int i = 0; i < 32; ++i) {
+                pattern[i] = signs[i] > 0 ? '+' : '-';
+            }
+            pattern[32] = '\0';
+            gguf_set_val_str(ctx_outs[0].get(), kv.key, pattern);
+        }
+    }
+
     // Set split info if needed
     if (n_split > 1) {
         for (size_t i = 0; i < ctx_outs.size(); ++i) {

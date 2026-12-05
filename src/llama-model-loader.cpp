@@ -533,6 +533,39 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
 
 
+// Apply the RQ sign masks baked into the GGUF (rq.signs.rq{2,3,4}) before any
+// RQ tensor is used. Env overrides that disagree with the GGUF are rejected, as
+// is a mask conflicting with one already used in this process.
+static void apply_rq_signs(const struct gguf_context * meta) {
+    if (meta == nullptr) {
+        return;
+    }
+    static const struct { const char * key; const char * env; enum ggml_type type; } slots[] = {
+        { "rq.signs.rq2", "RQ2_SIGNS", GGML_TYPE_RQ2 },
+        { "rq.signs.rq3", "RQ3_SIGNS", GGML_TYPE_RQ3 },
+        { "rq.signs.rq4", "RQ4_SIGNS", GGML_TYPE_RQ4 },
+    };
+    for (const auto & slot : slots) {
+        const int kid = gguf_find_key(meta, slot.key);
+        if (kid < 0) {
+            continue;
+        }
+        if (gguf_get_kv_type(meta, kid) != GGUF_TYPE_STRING) {
+            throw std::runtime_error(format("%s: %s must be a string\n", __func__, slot.key));
+        }
+        const char * val = gguf_get_val_str(meta, kid);
+        const char * env = getenv(slot.env);
+        if (env != nullptr && strcmp(env, val) != 0) {
+            throw std::runtime_error(format("%s: %s = %s in GGUF but env %s = %s\n",
+                __func__, slot.key, val, slot.env, env));
+        }
+        if (!ggml_rq_set_signs(slot.type, val)) {
+            throw std::runtime_error(format("%s: %s = %s conflicts with an already-used sign mask\n",
+                __func__, slot.key, val));
+        }
+    }
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -842,6 +875,8 @@ llama_model_loader::llama_model_loader(
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
+
+    apply_rq_signs(metadata);
 }
 
 std::string llama_model_loader::get_arch_name() const {
