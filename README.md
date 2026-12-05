@@ -71,7 +71,7 @@ The mid-range values stop being systematically crushed — the 2.0s land at 2.30
 
 The full pipeline, per sub-block at any bit width:
 
-$$\hat{\mathbf{w}} = \frac{1}{\sqrt{32}} H_{32} \mathcal{Q}^{-1}\left(\mathcal{Q}_b\left(\frac{1}{\sqrt{32}} H_{32} D \mathbf{w}\right)\right)$$
+$$\hat{\mathbf{w}} = \frac{1}{\sqrt{32}} D H_{32} \mathcal{Q}^{-1}\left(\mathcal{Q}_b\left(\frac{1}{\sqrt{32}} H_{32} D \mathbf{w}\right)\right)$$
 
 At inference the standard K-quant scale/index machinery applies unchanged; the rotation itself is paid **once per activation token** (fused into the activation quantizer), not once per weight — that is what keeps RQ at Q4_K-class kernel speed.
 

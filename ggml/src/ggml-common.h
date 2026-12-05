@@ -356,24 +356,9 @@ static_assert(sizeof(block_q4_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2,
 
 // Rotated Quant 4-bit Large: 256-element superblock, WHT-rotated uniform 4-bit fit.
 // 8 sub-blocks of 32 elements, per-subblock scale+min (6-bit).
-// Method C (1-outlier sparse): at most 1 heavy-tail outlier per 32-el sub-block is
-// extracted (stored exactly) so the uniform 4-bit fit runs on the inlier mass; the
-// outlier is patched back at decode. weight = d*sc*L - dmin*m (rotated domain) ->
-// inverse WHT, then the outlier lane is corrected by ol_delta.
-//
-// Sparse FP16 outlier storage (156 B = 4.875 bpw). Across the 8 sub-blocks the
-// quantizer selects <=1 outlier each (largest |w|>3sigma, lane!=31) and keeps only
-// the RQ4_OL_SLOTS=4 largest-magnitude ones; the rest stay in the uniform fit. The
-// block reserves a FIXED 4 slots (branch-light decode) but on average far fewer are
-// active, so the budget is the reservation, not the population.
-//   ol_loc [s]   : (sub_block<<5)|lane for slot s. lane==31 (low 5 bits == 0x1F) is
-//                  the empty sentinel; lane 31 is reserved and never selected, so any
-//                  active slot has lane in 0..30 and a distinct sub_block.
-//   ol_delta[s]  : FP16 delta = w_orig - w_nat_hat at that lane (natural domain).
-//                  Decode: w_nat_hat += ol_delta on the matching lane reconstructs the
-//                  original weight exactly up to FP16 (no int8/dscale quantization loss).
+// weight = d*sc*L - dmin*m (rotated domain) -> inverse WHT to natural domain.
+// No outlier tail: the uniform fit runs on the full rotated sub-block.
 #define QK_RQ4 QK_K
-#define RQ4_OL_SLOTS 4                // reserved outlier slots per superblock (<=8 sub-blocks)
 typedef struct {
     GGML_EXTENSION union {
         struct {
@@ -385,8 +370,7 @@ typedef struct {
     uint8_t scales[K_SCALE_SIZE];              // 12 bytes: 8×6-bit sub-block scales + 8×6-bit mins
     uint8_t qs[QK_RQ4 / 2];                // 128 bytes: 256×4-bit uniform levels (WHT-rotated domain)
 } block_rq4;
-// 4 + 12 + 128 = 144 bytes (4.5 bpw); byte-identical layout to block_q4_K. No-outlier Repo B: the
-// ol_loc/ol_delta tail was dropped (it was sentinel-dead here). 16-byte aligned.
+// 4 + 12 + 128 = 144 bytes (4.5 bpw); byte-identical layout to block_q4_K. 16-byte aligned.
 static_assert(sizeof(block_rq4) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_RQ4/2,
               "wrong rq4 block size/padding");
 

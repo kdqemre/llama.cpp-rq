@@ -5757,21 +5757,6 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
 // TurboQuant RQ4: WHT rotation + 4-bit Lloyd-Max 16-level codebook (4.5 bpw)
 //
 
-// Lloyd-Max 16-level centroids for N(0,1), MSE = 0.00812
-const float RQ4_CENTROIDS[16] = {
-    -2.732127f, -2.068495f, -1.617513f, -1.255729f,
-    -0.941906f, -0.656424f, -0.387837f, -0.128323f,
-     0.128323f,  0.387837f,  0.656424f,  0.941906f,
-     1.255729f,  1.617513f,  2.068495f,  2.732127f
-};
-
-static const float RQ4_BOUNDARIES[15] = {
-    -2.400311f, -1.843004f, -1.436621f, -1.098817f,
-    -0.799165f, -0.522130f, -0.258080f,  0.000000f,
-     0.258080f,  0.522130f,  0.799165f,  1.098817f,
-     1.436621f,  1.843004f,  2.400311f
-};
-
 // DEFAULT for this monolith repo: the rand2 pattern (random.seed(2) derived),
 // baked in so the no-env-var default already matches the validated rand2 sweep.
 const float RQ4_SIGNS[32] = {
@@ -5793,57 +5778,6 @@ const float * rq4_signs_ptr(void) {
         inited = true;
     }
     return cached;
-}
-
-// RQ4 no-outlier quantization mode (research sweep). When RQ4_NO_OUTLIER is
-// set, quantize_row_rq4_ref() skips outlier extraction entirely and fits the
-// 4-bit uniform quant on the FULL rotated weights (all ol_loc[] = 0x1F sentinel,
-// all ol_delta[] = 0). Default (unset): the current full quantizer with
-// outliers, byte-identical.
-static bool rq4_no_outlier_mode(void) {
-    static bool inited = false;
-    static bool flag   = false;
-    if (!inited) {
-        // Monolith default: NO-OUTLIER unless RQ4_KEEP_OUTLIER is set.
-        flag   = (getenv("RQ4_KEEP_OUTLIER") == NULL);
-        inited = true;
-    }
-    return flag;
-}
-
-static inline uint8_t rq4_choose_index(float v) {
-    uint8_t idx = 0;
-    if (v > RQ4_BOUNDARIES[7]) {
-        idx = 8;
-        if (v > RQ4_BOUNDARIES[11]) {
-            if (v > RQ4_BOUNDARIES[13]) {
-                idx = (v > RQ4_BOUNDARIES[14]) ? 15u : 14u;
-            } else {
-                idx = (v > RQ4_BOUNDARIES[12]) ? 13u : 12u;
-            }
-        } else {
-            if (v > RQ4_BOUNDARIES[9]) {
-                idx = (v > RQ4_BOUNDARIES[10]) ? 11u : 10u;
-            } else {
-                idx = (v > RQ4_BOUNDARIES[8]) ? 9u : 8u;
-            }
-        }
-    } else {
-        if (v > RQ4_BOUNDARIES[3]) {
-            if (v > RQ4_BOUNDARIES[5]) {
-                idx = (v > RQ4_BOUNDARIES[6]) ? 7u : 6u;
-            } else {
-                idx = (v > RQ4_BOUNDARIES[4]) ? 5u : 4u;
-            }
-        } else {
-            if (v > RQ4_BOUNDARIES[1]) {
-                idx = (v > RQ4_BOUNDARIES[2]) ? 3u : 2u;
-            } else {
-                idx = (v > RQ4_BOUNDARIES[0]) ? 1u : 0u;
-            }
-        }
-    }
-    return idx;
 }
 
 static void rq4_rht_forward(const float * GGML_RESTRICT in, float * GGML_RESTRICT out) {
@@ -5888,15 +5822,9 @@ static void rq4_subblock_quantize(const float * GGML_RESTRICT x, const float * G
     make_qkx2_quants(n, nmax, rotated, weights, L, the_min, NULL, rmin, rdelta, nstep, false);
 }
 
-// Method C (1-outlier sparse): WHT-rotated uniform 4-bit fit + sparse FP16 outlier
-// extraction. For each 32-element sub-block: compute sigma, take the 1 largest-
-// magnitude weight with |w|>3sigma (lane 31 reserved as sentinel, so skipped). Across
-// the 8 sub-blocks keep only the RQ4_OL_SLOTS=4 largest-magnitude candidates; zero
-// exactly those, forward-WHT the remaining inlier mass and fit uniform 4-bit levels
-// (make_qkx2_quants). With the rounded scale/min, reconstruct w_nat_hat via inverse-
-// WHT at each kept outlier lane and store ol_delta = w_orig - w_nat_hat (FP16). Decode
-// adds the delta at the outlier lane -> exact recovery up to FP16; the uniform fit no
-// longer allocates levels to heavy tails, so its error (and PPL) drops sharply.
+// Quantize one 256-element superblock: per 32-element sub-block, forward-WHT
+// (per-lane random signs + Hadamard, normalized), then a uniform 4-bit
+// scale+min fit via make_qkx2_quants with magnitude-weighted least squares.
 void quantize_row_rq4_ref(const float * GGML_RESTRICT x, block_rq4 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_RQ4 == 0);
     const int nb = k / QK_RQ4;
@@ -5907,73 +5835,16 @@ void quantize_row_rq4_ref(const float * GGML_RESTRICT x, block_rq4 * GGML_RESTRI
     float   weights[32];
     float   mins  [QK_RQ4/32];
     float   scales[QK_RQ4/32];
-    float   rot  [QK_RQ4];   // WHT-rotated sub-blocks (8 x 32) of the ZEROED-at-outliers vector
-
-    int   cand_lane[QK_RQ4/32];
-    float cand_mag [QK_RQ4/32];
-    bool  active   [QK_RQ4/32];
-
-    const bool no_outlier = rq4_no_outlier_mode();
+    float   rot  [QK_RQ4];   // WHT-rotated sub-blocks (8 x 32)
 
     for (int i = 0; i < nb; i++) {
         float max_scale = 0;
         float max_min = 0;
 
-        // No-outlier mode (RQ4_NO_OUTLIER set): skip candidate detection and the
-        // greedy selection entirely; every sub-block stays inactive => Pass 1
-        // forward-WHTs the FULL weights (no lane zeroed), Pass 2 writes no FP16
-        // deltas, and every ol_loc[slot] retains the 0x1F sentinel + 0 delta set
-        // below. Default (env unset) runs the existing outlier extraction.
-        for (int j = 0; j < nsub; ++j) active[j] = false;
-        if (!no_outlier) {
-            // Detect candidates: <=1 per sub-block (largest |w|>3sigma, lane!=31).
-            for (int j = 0; j < nsub; ++j) {
-                const float * xj = x + 32*j;
-                float mean = 0.0f;
-                for (int l = 0; l < 32; ++l) mean += xj[l];
-                mean /= 32.0f;
-                float var = 0.0f;
-                for (int l = 0; l < 32; ++l) { float dd = xj[l] - mean; var += dd*dd; }
-                var /= 32.0f;
-                const float sigma = sqrtf(var);
-
-                cand_lane[j] = -1; cand_mag[j] = -1.0f;
-                if (sigma > 0.0f) {
-                    const float thr = 3.0f*sigma;
-                    int bl = -1; float bmag = -1.0f;
-                    for (int l = 0; l < 32; ++l) {
-                        if (l == 31) continue;             // lane 31 reserved as sentinel
-                        const float a = fabsf(xj[l]);
-                        if (a > thr && a > bmag) { bmag = a; bl = l; }
-                    }
-                    cand_lane[j] = bl; cand_mag[j] = bmag;
-                }
-            }
-
-            // Keep the RQ4_OL_SLOTS largest-magnitude candidates (greedy; <=8 picks).
-            for (int s = 0; s < RQ4_OL_SLOTS; ++s) {
-                int best = -1; float bestm = -1.0f;
-                for (int j = 0; j < nsub; ++j) {
-                    if (!active[j] && cand_lane[j] >= 0 && cand_mag[j] > bestm) {
-                        bestm = cand_mag[j]; best = j;
-                    }
-                }
-                if (best < 0) break;
-                active[best] = true;
-            }
-        }
-
-        // Pass 1: per sub-block — zero the active outlier, forward-WHT, fit uniform.
+        // Pass 1: per sub-block — forward-WHT, fit uniform.
         for (int j = 0; j < nsub; ++j) {
             const float * xj = x + 32*j;
-            float xz[32];
-            if (active[j]) {
-                const int cl = cand_lane[j];
-                for (int l = 0; l < 32; ++l) xz[l] = (l == cl) ? 0.0f : xj[l];
-            } else {
-                for (int l = 0; l < 32; ++l) xz[l] = xj[l];
-            }
-            rq4_rht_forward(xz, rot + 32*j);
+            rq4_rht_forward(xj, rot + 32*j);
 
             float sum_x2 = 0;
             for (int l = 0; l < 32; ++l) sum_x2 += rot[32*j + l] * rot[32*j + l];

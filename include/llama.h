@@ -161,7 +161,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_RQ4_K_L       = 47, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_RQ3_K_L       = 48, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_RQ2_K_L       = 49, // 2.50 bpw Rotated Quant 2-bit Large
-        LLAMA_FTYPE_MOSTLY_RQFP4         = 50, // Rotated FP4 (E2M1 + UE4M3, WHT) except 1d tensors
+        LLAMA_FTYPE_MOSTLY_RQFP4         = 50, // Rotated FP4: uniform 16-level with per-32 FP16 scale/min (WHT), 5.0 bpw except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

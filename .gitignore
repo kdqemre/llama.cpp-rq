@@ -153,3 +153,7 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# agent-local files (not part of llama.cpp)
+CLAUDE.md
+.gemini/settings.json

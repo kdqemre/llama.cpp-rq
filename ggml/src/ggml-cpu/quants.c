@@ -1349,8 +1349,7 @@ static inline void unpack_scale_min_k4(int j, const uint8_t * q, uint8_t * d, ui
 }
 
 // Extern declarations for RQ4 codebook constants (defined in ggml-quants.c)
-extern const float RQ4_CENTROIDS[16];
-extern const float RQ4_SIGNS[32];
+extern const float RQ3_SIGNS[32];
 // RQ4 sign-pattern parameterization (research sweep). Defined in
 // ggml-quants.c. Parses RQ4_SIGNS (32-char '+'/'-' string) once and caches;
 // default (unset/malformed) == RQ4_SIGNS[] golden literal (byte-identical).

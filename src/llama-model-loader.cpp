@@ -61,7 +61,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_RQ4_K_L:   name = LLAMA_FTYPE_PREFIX "RQ4_K_L - 4.50 bpw Rotated Quant 4-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQ3_K_L:   name = LLAMA_FTYPE_PREFIX "RQ3_K_L - 3.50 bpw Rotated Quant 3-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQ2_K_L:   name = LLAMA_FTYPE_PREFIX "RQ2_K_L - 2.50 bpw Rotated Quant 2-bit Large"; break;
-        case LLAMA_FTYPE_MOSTLY_RQFP4:     name = LLAMA_FTYPE_PREFIX "RQFP4 - 4.50 bpw Rotated FP4 (E2M1 + E4M3 block scales, WHT)"; break;
+        case LLAMA_FTYPE_MOSTLY_RQFP4:     name = LLAMA_FTYPE_PREFIX "RQFP4 - 5.00 bpw Rotated FP4 (uniform 16-level, per-32 FP16 scale/min, WHT)"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:    name = LLAMA_FTYPE_PREFIX "IQ2_XS - 2.3125 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_S:     name = LLAMA_FTYPE_PREFIX "IQ2_S - 2.5 bpw"; break;
