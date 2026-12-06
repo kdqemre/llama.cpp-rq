@@ -101,19 +101,6 @@ These rows mix model revisions and harnesses; they are not a controlled comparis
 
 ### Q_K vs RQ — single-harness 27B KLD
 
-All rows: `Qwen3.8-27B-BF16`, this tree at `6505e490c`, `kld_mix_27b.txt`, `-c 512 -b 512 --chunks 4 -fa off`, no `--imatrix`, same BF16 reference (`sha256 8ebd93e…`). `Size` is decimal GB; `Δ KLD` is RQ − Q_K (negative is better); decode is median/aggregate t/s.
-
-| Pair | Size | bpw | Mean KLD | p99 | p99.9 | max | SameTop | PPL | GSM8K | decode | Δ KLD |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Q2_K | 10.85 GB | 3.18 | .4099 | 4.524 | 5.768 | 7.567 | 80.39 | 3.4639 | 9/10 | 40.86/40.68 | — |
-| RQ2_K_L | 12.6 GB | 3.70 | .3518 | 3.676 | 5.438 | 6.335 | 82.45 | 3.1842 | 10/10 | 49.75/48.64 | −.0581 |
-| Q3_K_M | 13.49 GB | 3.95 | .1446 | 2.785 | 3.716 | 4.578 | 89.71 | 2.6622 | 7/10 | 36.72/35.62 | — |
-| RQ3_K_L | 14.8 GB | 4.33 | .1154 | 1.768 | 3.396 | 5.547 | 91.77 | 2.7779 | 10/10 | 40.55/39.48 | −.0292 |
-| Q4_K_M | 16.80 GB | 4.92 | .0732 | 1.466 | 3.474 | 8.158 | 93.63 | 2.5899 | 8/10 | 35.29/34.45 | — |
-| RQ4_K_L | 17.9 GB | 5.25 | .0421 | .701 | 1.678 | 5.276 | 94.90 | 2.4035 | 10/10 | 40.02/39.88 | −.0311 |
-| Q5_K_M | 19.53 GB | 5.72 | .0142 | .249 | .544 | 1.060 | 96.28 | 2.4655 | 8/10 | 31.29/30.38 | — |
-| RQFP4 | 17.9 GB | 5.24 | .0546 | 1.031 | 2.679 | 4.684 | 93.92 | 2.4508 | 10/10 | 42.34/41.48 | +.0404 |
-
 <img width="2752" height="1536" alt="KLD" src="https://github.com/user-attachments/assets/5eb7311e-1bfa-44c4-b5bd-fde88d5fc219" />
 
 
