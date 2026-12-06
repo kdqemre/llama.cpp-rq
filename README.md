@@ -70,6 +70,8 @@ $$\mathbf{x}' = \frac{1}{\sqrt{32}} H_{32} D \mathbf{x}$$
 
 $$\|\mathbf{x}'\| = \|\mathbf{x}\|$$
 
+$$\lVert \mathbf{x}' \rVert_2 = \lVert \mathbf{x} \rVert_2$$
+
 The transform preserves the L2 norm and **dilutes spikes**. Apply it to the exact same block ($H_8$ shown for readability):
 
 $$\frac{1}{\sqrt{8}} H_8 \mathbf{w} = [18.0, -14.5, -14.1, 12.7, -14.5, 13.8, 12.7, -12.7]$$
