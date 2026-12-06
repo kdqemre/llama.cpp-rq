@@ -115,6 +115,9 @@ All rows: `Qwen3.8-27B-BF16`, this tree at `6505e490c`, `kld_mix_27b.txt`, `-c 5
 | Q5_K_M | 19.53 GB | 5.72 | .0142 | .249 | .544 | 1.060 | 96.28 | 2.4655 | 8/10 | 31.29/30.38 | — |
 | RQFP4 | 17.9 GB | 5.24 | .0546 | 1.031 | 2.679 | 4.684 | 93.92 | 2.4508 | 10/10 | 42.34/41.48 | +.0404 |
 
+<img width="399" height="84" alt="Ekran Görüntüsü - 2026-12-06 15-06-16" src="https://github.com/user-attachments/assets/8fcd5575-d196-4ac2-b025-1c8abdfc277c" />
+
+
 Against `Q4_K_M` (16.80 GB), `RQFP4` (17.9 GB) lowers Mean KLD by `−0.0186` (`−25.4%`) and `p99` by `−29.7%` while decoding `+20.0%` faster (42.34 vs 35.29 t/s median); `Q5_K_M` (19.53 GB) achieves lower KLD at higher VRAM and lower decode speed.
 
 **Honest scoping:** rotation helps where bits are scarce (2/3/4). At 5 bits, blanket RQ5 won PPL but lost GSM8K and was rejected. The shipped 5-bit-class format is **RQFP4** (`block_rqfp4`, QK=64; 5.00 nominal / 5.24 measured bpw): 40 B per 64 weights, two 32-element WHT sub-blocks, per-32 FP16 `d`/`dmin`, uniform 4-bit codes `0..15`, and the shared `rq.signs.rq4` sign slot. It is **not** E2M1 and **not** 4.5 bpw. This repo ships `RQ2`, `RQ3`, `RQ4`, and `RQFP4`.
