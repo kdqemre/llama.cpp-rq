@@ -6,10 +6,12 @@
 // functions dequantize_row_rq4 / ggml_vec_dot_rq4_f32, so a
 // two-backend graph compare is exactly the desired CUDA-vs-CPU equivalence.
 //
-// Three checks:
+// Checks:
 //   (a) DEQUANT  via get_rows  -> CUDA k_get_rows_rq4  vs CPU dequantize_row_rq4
-//   (b) VEC_DOT  via mul_mat   -> CUDA MMVQ (n=1, large K) vs CPU ggml_vec_dot_rq4_f32
-//   (c) MMQ probe via mul_mat  -> CUDA MMQ (n=64) path    [informational; suspected divergent]
+//   (b) MOE      via mul_mat_id -> CUDA expert kernels vs CPU, with F32 reference
+//   (c) VEC_DOT  via mul_mat   -> CUDA MMVQ/MMQ vs CPU ggml_vec_dot_rq4_f32
+//   (d) GET_ROWS checksum + microbenchmark
+//   (e) heavy-tailed dequant round-trip
 //
 // Modeled on tests/test-tq3-kv-cache-cuda.cpp. Public GGML API only; no
 // internal headers required (GGML_BACKEND_DL=OFF build links everything in).
@@ -204,15 +206,113 @@ static ggml_tensor * build_mul_mat(ggml_context * ctx) {
     return out;
 }
 
+// (b) MoE expert matmul: as = RQ4 [k, m, n_expert], b = F32 [k, 1, n],
+//     ids = I32 [n_used, n], dst = F32 [m, n_used, n].
+struct cfg_moe { int64_t k; int64_t m; int64_t n_tokens; int64_t n_expert; int64_t n_used; };
+static cfg_moe  g_cur_moe = { 2048, 512, 1, 64, 8 };
+static ggml_type g_moe_as_type = GGML_TYPE_RQ4;
+
+static ggml_tensor * build_mul_mat_id(ggml_context * ctx) {
+    const cfg_moe & c = g_cur_moe;
+    ggml_tensor * as  = ggml_new_tensor_3d(ctx, g_moe_as_type, c.k, c.m, c.n_expert);
+    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.k, 1, c.n_tokens);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_used, c.n_tokens);
+    ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+    ggml_set_name(as,  "as");
+    ggml_set_name(b,   "b");
+    ggml_set_name(ids, "ids");
+    return out;
+}
+
+static std::vector<float> dequantize_rq4_cpu(ggml_backend_t be_cpu,
+                                             const std::vector<uint8_t> & packed,
+                                             int64_t nrow, int64_t ncol) {
+    const cfg_getrows saved = g_gr;
+    g_gr = { ncol, nrow };
+    std::vector<int32_t> idx(nrow);
+    for (int64_t i = 0; i < nrow; ++i) idx[i] = (int32_t) i;
+    std::vector<tensor_input> in = {
+        { "a",   packed.data(), packed.size() },
+        { "idx", idx.data(),    idx.size() * sizeof(int32_t) },
+    };
+    auto out = run_graph_float(be_cpu, build_get_rows, in, "out");
+    g_gr = saved;
+    return out;
+}
+
+static bool run_moe_case(ggml_backend_t be_cpu, ggml_backend_t be_cuda,
+                         const cfg_moe & c, uint32_t seed, double tol_nmse,
+                         const char * label) {
+    g_cur_moe = c;
+    const int64_t n_as_rows = c.m * c.n_expert;
+    std::vector<float> f32_src;
+    auto packed = make_rq4(n_as_rows, c.k, seed, f32_src);
+
+    std::vector<float> f32_b((size_t) c.k * c.n_tokens);
+    uint32_t s = seed ^ 0x9E3779B9u;
+    for (auto & v : f32_b) v = frand(s);
+    std::vector<int32_t> ids((size_t) c.n_used * c.n_tokens);
+    for (int64_t t = 0; t < c.n_tokens; ++t) {
+        for (int64_t e = 0; e < c.n_used; ++e) {
+            ids[t * c.n_used + e] = (int32_t) ((e + 3 * t) % c.n_expert);
+        }
+    }
+
+    std::vector<tensor_input> rq_in = {
+        { "as",  packed.data(), packed.size() },
+        { "b",   f32_b.data(),  f32_b.size() * sizeof(float) },
+        { "ids", ids.data(),    ids.size() * sizeof(int32_t) },
+    };
+    g_moe_as_type = GGML_TYPE_RQ4;
+    auto rq_cpu  = run_graph_float(be_cpu,  build_mul_mat_id, rq_in, "out");
+    auto rq_cuda = run_graph_float(be_cuda, build_mul_mat_id, rq_in, "out");
+
+    auto f32_as = dequantize_rq4_cpu(be_cpu, packed, n_as_rows, c.k);
+    std::vector<tensor_input> f32_in = {
+        { "as",  f32_as.data(), f32_as.size() * sizeof(float) },
+        { "b",   f32_b.data(),  f32_b.size() * sizeof(float) },
+        { "ids", ids.data(),    ids.size() * sizeof(int32_t) },
+    };
+    g_moe_as_type = GGML_TYPE_F32;
+    auto f32_cpu = run_graph_float(be_cpu, build_mul_mat_id, f32_in, "out");
+    g_moe_as_type = GGML_TYPE_RQ4;
+
+    char ref_label[64];
+    char cuda_label[64];
+    std::snprintf(ref_label,  sizeof(ref_label),  "%s vs F32", label);
+    std::snprintf(cuda_label, sizeof(cuda_label), "%s CPU vs CUDA", label);
+
+    // F32 and RQ4 CPU dots accumulate in different orders. At K=2048 and
+    // dot magnitudes ~50, max_abs ~1.4e-4 is expected; 5e-4 absolute with
+    // 1e-6 NMSE still catches routing, type, and dequantization errors.
+    bool ok = true;
+    ok = diff(f32_cpu, rq_cpu, ref_label, 5e-4, 1e-6) && ok;
+    ok = diff(rq_cpu, rq_cuda, cuda_label, 1.0, tol_nmse) && ok;
+    return ok;
+}
+
+static bool run_get_rows_cpu_cuda(ggml_backend_t be_cpu, ggml_backend_t be_cuda) {
+    g_gr = { 2048, 4096 };
+    std::vector<float> f32_a;
+    auto packed = make_rq4(g_gr.nrow, g_gr.ncol, 0x600D5EEDu, f32_a);
+    std::vector<int32_t> idx(g_gr.nrow);
+    for (int64_t i = 0; i < g_gr.nrow; ++i) idx[i] = (int32_t) i;
+    std::vector<tensor_input> in = {
+        { "a",   packed.data(), packed.size() },
+        { "idx", idx.data(),    idx.size() * sizeof(int32_t) },
+    };
+    auto cpu  = run_graph_float(be_cpu,  build_get_rows, in, "out");
+    auto cuda = run_graph_float(be_cuda, build_get_rows, in, "out");
+    return diff(cpu, cuda, "GET_ROWS CPU vs CUDA exact", 0.0, 0.0);
+}
+
 // ---------------------------------------------------------------------------
-// (d) CUDA-only get_rows bit-identity checksum + microbenchmark.
-//     CPU get_rows cannot take a quantized src0 (aborts in ops.cpp), so a
-//     two-backend diff is impossible. Instead we run get_rows on CUDA over a
-//     FIXED synthetic RQ4 tensor and emit a deterministic checksum (sum of
-//     squares + 64-bit FNV-1a over the raw F32 output bytes). This is a
-//     bit-identity oracle: it must be byte-for-byte identical before/after any
-//     internal refactor of k_get_rows_rq4 (only the thread/block->superblock
-//     mapping may change; the dequant math must not).
+// (d) CUDA get_rows bit-identity checksum + microbenchmark.
+//     CPU get_rows supports quantized src0, so exact CPU/CUDA parity is
+//     checked separately. This checksum remains the bit-identity oracle: it
+//     must be byte-for-byte identical before/after any internal refactor of
+//     k_get_rows_rq4 (only the thread/block->superblock mapping may change;
+//     the dequant math must not).
 // ---------------------------------------------------------------------------
 static uint64_t fnv1a64(const void * data, size_t nbytes) {
     const uint8_t * p = (const uint8_t *) data;
@@ -275,8 +375,33 @@ static void time_getrows_cuda(ggml_backend_t be_cuda, const char * label,
 }
 
 // ---------------------------------------------------------------------------
-int main(void)
+int main(int argc, char ** argv)
 {
+    bool alt_signs = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--alt-signs") == 0) {
+            alt_signs = true;
+        }
+    }
+    if (alt_signs) {
+        const char * pattern = "+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-";
+        if (!ggml_rq_set_signs(GGML_TYPE_RQ4, pattern)) {
+            std::printf("failed to set alternate RQ4 signs\n");
+            return 1;
+        }
+        float signs[32] = {};
+        if (!ggml_rq_get_signs(GGML_TYPE_RQ4, signs)) {
+            std::printf("failed to read alternate RQ4 signs\n");
+            return 1;
+        }
+        std::printf("RQ4 alternate signs: ");
+        for (int i = 0; i < 32; ++i) {
+            std::printf("%c", signs[i] > 0.0f ? '+' : '-');
+        }
+        std::printf(" (hash %016llx)\n",
+                    (unsigned long long) fnv1a64(signs, sizeof(signs)));
+    }
+
     ggml_backend_load_all();
 
     ggml_backend_t be_cuda = pick_backend_by_reg("CUDA");
@@ -292,11 +417,25 @@ int main(void)
 
     bool ok = true;
 
-    // ---- (a) VEC_DOT via mul_mat, n=1, small K -> generic MMVQ (vecdotq.cuh)
-    //         NOTE: CPU get_rows does NOT support quantized src0 (aborts in
-    //         ops.cpp), so the dequant math is validated through the mul_mat
-    //         vec_dot path instead. K = 8 blocks (< 144) avoids the specialized
-    //         ncols1 kernel, exercising the generic vec_dot_rq4_q8_1.
+    // ---- (a) GET_ROWS exact CPU/CUDA parity -------------------------------
+    ok = run_get_rows_cpu_cuda(be_cpu, be_cuda) && ok;
+
+    // ---- (b) MOE MUL_MAT_ID expert parity --------------------------------
+    // Qwen4 geometry: 64 experts, 8 selected per token. n=1 exercises the
+    // decode MMVQ path; n=64 exercises the prefill MMQ path. The F32 reference
+    // is the CPU dequantization of the same packed RQ4 expert tensors.
+    ok = run_moe_case(be_cpu, be_cuda, { 2048, 512,  1, 64, 8 }, 0x51A7E001u, 1e-3,
+                      "MOE gate/up n=1") && ok;
+    ok = run_moe_case(be_cpu, be_cuda, { 2048, 512, 64, 64, 8 }, 0x51A7E002u, 5e-3,
+                      "MOE gate/up n=64") && ok;
+    ok = run_moe_case(be_cpu, be_cuda, {  512, 2048, 1, 64, 8 }, 0x51A7E003u, 1e-3,
+                      "MOE down n=1") && ok;
+    ok = run_moe_case(be_cpu, be_cuda, {  512, 2048, 64, 64, 8 }, 0x51A7E004u, 5e-3,
+                      "MOE down n=64") && ok;
+
+    // ---- (c) VEC_DOT via mul_mat, n=1, small K -> generic MMVQ (vecdotq.cuh)
+    //         K = 8 blocks (< 144) avoids the specialized ncols1 kernel,
+    //         exercising the generic vec_dot_rq4_q8_1.
     {
         g_cur_mm = { 16, 1, 8 * QK };
         std::vector<float> f32_a, f32_b((size_t) g_cur_mm.k * g_cur_mm.n);
@@ -314,7 +453,7 @@ int main(void)
         ok = diff(cpu, cuda, "VECDOT mul_mat n=1 smallK (generic MMVQ)", 1.0, 1e-3) && ok;
     }
 
-    // ---- (b) VEC_DOT via mul_mat, n=1 -> MMVQ -----------------------------
+    // ---- (d) VEC_DOT via mul_mat, n=1 -> MMVQ -----------------------------
     {
         g_cur_mm = g_mm_mmvq;
         std::vector<float> f32_a, f32_b((size_t) g_cur_mm.k * g_cur_mm.n);
@@ -333,7 +472,7 @@ int main(void)
         ok = diff(cpu, cuda, "VECDOT mul_mat n=1 (MMVQ)", 1.0, 1e-3) && ok;
     }
 
-    // ---- (c) MMQ probe, n=64 (informational) ------------------------------
+    // ---- (e) MMQ probe, n=64 ----------------------------------------------
     {
         g_cur_mm = g_mm_mmq;
         std::vector<float> f32_a, f32_b((size_t) g_cur_mm.k * g_cur_mm.n);
@@ -353,7 +492,7 @@ int main(void)
         ok = diff(cpu, cuda, "VECDOT mul_mat n=64 (MMQ prefill)", 1.0, 5e-3) && ok;
     }
 
-    // ---- (c2) MMQ probe with HEAVY-TAILED weights (exercises outliers) ------
+    // ---- (f) MMQ probe with HEAVY-TAILED weights (exercises outliers) ------
     {
         g_cur_mm = g_mm_mmq;
         std::vector<float> f32_a, f32_b((size_t) g_cur_mm.k * g_cur_mm.n);
@@ -372,7 +511,7 @@ int main(void)
     }
 
 
-    // ---- (d) CUDA-only get_rows bit-identity checksum + microbenchmark -----
+    // ---- (g) CUDA get_rows bit-identity checksum + microbenchmark ---------
     // Two shapes: a clean multiple of the pack width (no tail guard) and a
     // partial tail (exercises the in-kernel bounds guard). Checksums are the
     // bit-identity oracle (must match before/after a kernel refactor); the
@@ -385,7 +524,7 @@ int main(void)
     // (active warps/block) rather than launch overhead dominates timing.
     time_getrows_cuda  (be_cuda, "GETROWS microbench (d3) large", 256 * QK, 512, 0xFEEDFACEu, 500);
 
-    // ---- (e) Dequant round-trip NMSE on HEAVY-TAILED data (the Method C regime) ----
+    // ---- (h) Dequant round-trip NMSE on HEAVY-TAILED data ------------------
     // Uniform [-1,1) noise has no >3sigma elements, so it never triggers the outlier
     // path. Build heavy-tailed weights (Gaussian + a few large spikes), quantize to
     // RQ4, dequant via CUDA get_rows, and report NMSE vs the original FP32.

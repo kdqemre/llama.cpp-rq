@@ -460,7 +460,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
 // mapping from an incompatible target type to its block-size-32 substitute
 static ggml_type fallback_type_for(const ggml_type target_type) {
     switch (target_type) {
-        // types on the left, block size 256; types on the right, block size 32
+        // types on the left, block size 256 or 64; types on the right, block size 32
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
@@ -474,6 +474,10 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:  return GGML_TYPE_Q4_0;
+        case GGML_TYPE_RQ2:
+        case GGML_TYPE_RQ3:    return GGML_TYPE_Q4_0;
+        case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQFP4:  return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
