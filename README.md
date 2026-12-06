@@ -97,15 +97,39 @@ A toy block can't show the whole picture — the payoff is statistical. Across a
 >
 > **Qwen3.8-27B, 8-shot, MTP-off:** RQ2_K_L 93 vs Q2_K 91 · RQ2_K_L-rqmod **98** · 3-bit tier: RQ3_K_L 97 = Q3_K_M 97 · 4-bit tier: RQ4_K_L 97 = Q4_K_M 97
 
-These rows mix model revisions and harnesses; they are not a controlled comparison. The table below uses one tree, one corpus, one BF16 reference, and no imatrix.
+These rows mix model revisions and harnesses; they are not a controlled comparison. The chart and table below use one tree (6505e490c), one corpus, one BF16 reference, no imatrix, and matched tensor maps to isolate pure WHT rotation effects.
 
-### Q_K vs RQ — single-harness 27B KLD
+### Q_K vs RQ — single-harness 27B KLD & speed (iso-size + standard recipes)
 
 <img width="2752" height="1536" alt="KLD" src="https://github.com/user-attachments/assets/5eb7311e-1bfa-44c4-b5bd-fde88d5fc219" />
 
+On identical tensor maps, WHT cuts Mean KLD by **−7.9% to −38.0%** and `p99` tail error by **−8.7% to −51.0%**:
 
+- **`RQ4 @ Q4_K_M`** (`16.81 GB` — byte-identical size to `Q4_K_M`) lowers Mean KLD by **`−38.0%`** (`0.0454` vs `0.0732`) and `p99` by **`−51.0%`** (`0.719` vs `1.466`) with only **`−2.2%`** decode difference (`44.71` vs `45.70 t/s`).
+- **`RQFP4`** (`17.89 GB`) beats its exact-size `17.95 GB` peer **`Q4_K @ RQ4_K_L`** in both quality (`−5.1%` Mean KLD, `−8.7%` `p99`) and decode speed (**`+2.1%`**, `43.50` vs `42.61 t/s`).
+- **`RQ2 @ Q2_K`** (`10.65 GB`, 220 MB smaller than `Q2_K`) lowers Mean KLD by **`−7.9%`** while accelerating prefill by **`+19.4%`** (`2119` vs `1775 t/s`).
 
-Against `Q4_K_M` (16.80 GB), `RQFP4` (17.9 GB) lowers Mean KLD by `−0.0186` (`−25.4%`) and `p99` by `−29.7%` while decoding `+20.0%` faster (42.34 vs 35.29 t/s median); `Q5_K_M` (19.53 GB) achieves lower KLD at higher VRAM and lower decode speed.
+<details>
+<summary>Full 12-variant table (iso-size maps + default RQ recipes + Q5_K_M)</summary>
+
+KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd93e…`, no `--imatrix`). Prefill/Decode are 2-prompt means on 2 fixed 8-shot GSM8K prompts (`--ignore-eos -n 512 -c 4096 -fa on --fit off -ngl 99 -t 8`) measured on RTX 4090 at a uniform **230 W** power limit (`66/66` layers GPU, CUDA Graphs active).
+
+| Format | Size (GB) | BPW | Mean KLD | p99 | SameTop % | PPL | Prefill (t/s) | Decode (t/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q2_K | 10.865 | 3.1781 | .409878 | 4.52418 | 80.392 | 3.4639 | 1774.67 | **64.31** |
+| RQ2 @ Q2_K | 10.647 | 3.1143 | .377594 | 4.03052 | 81.569 | 3.2808 | **2118.54** | 57.45 |
+| RQ2_K_L | 12.646 | 3.6999 | .351795 | 3.67609 | 82.451 | 3.1842 | **2137.49** | 53.50 |
+| Q3_K_M | 13.501 | 3.9500 | .144594 | 2.78454 | 89.706 | 2.6622 | **2051.10** | **52.03** |
+| RQ3 @ Q3_K_M | 13.634 | 3.9892 | .129355 | 1.73352 | 90.392 | 2.7682 | **2059.59** | 46.94 |
+| RQ3_K_L | 14.786 | 4.3263 | .115357 | 1.76825 | 91.765 | 2.7779 | **2015.82** | 43.81 |
+| Q4_K_M | 16.811 | 4.9193 | .073202 | 1.46626 | 93.627 | 2.5899 | **2149.60** | **45.70** |
+| RQ4 @ Q4_K_M | 16.811 | 4.9193 | .045422 | .71881 | 95.196 | 2.4103 | **2085.57** | 44.71 |
+| Q4_K @ RQ4_K_L | 17.948 | 5.2523 | .057536 | 1.12935 | 94.510 | 2.5672 | **2103.87** | 42.61 |
+| RQ4_K_L | 17.948 | 5.2523 | .042148 | .70125 | 94.902 | 2.4035 | **1953.16** | 39.94 |
+| RQFP4 | 17.892 | 5.2358 | .054580 | 1.03084 | 93.922 | 2.4508 | **2077.30** | 43.50 |
+| Q5_K_M | 19.536 | 5.7172 | .014177 | .24908 | 96.275 | 2.4655 | **2017.32** | 39.72 |
+
+</details>
 
 **Honest scoping:** rotation helps where bits are scarce (2/3/4). At 5 bits, blanket RQ5 won PPL but lost GSM8K and was rejected. The shipped 5-bit-class format is **RQFP4** (`block_rqfp4`, QK=64; 5.00 nominal / 5.24 measured bpw): 40 B per 64 weights, two 32-element WHT sub-blocks, per-32 FP16 `d`/`dmin`, uniform 4-bit codes `0..15`, and the shared `rq.signs.rq4` sign slot. It is **not** E2M1 and **not** 4.5 bpw. This repo ships `RQ2`, `RQ3`, `RQ4`, and `RQFP4`.
 
@@ -114,13 +138,16 @@ Against `Q4_K_M` (16.80 GB), `RQFP4` (17.9 GB) lowers Mean KLD by `−0.0186` (`
 - Base tree: upstream `4066b9d40`; ggml 1.2.0; the shipped RQ tree is `6505e490c`.
 - E2: `mmvq_two_rows_ncols1` for RQ2 only; 27B decode **+6.7% median / +5.4% aggregate** with bit-identical quality.
 - Build: `cmake -S . -B build_cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_FA=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_CURL=OFF`; `ctest -R 'test-rq|test-quantize-fns'` **7/7**.
-- KLD/GSM harness: `llama-perplexity` with `-c 512 -b 512 --chunks 4 -fa off --fit off -ngl 99` against the frozen `ref_27b_bf16.kld`; 10 frozen GSM8K prompts via `llama-completion` (`--temp 0 -n 4096 --fit off -ngl 99`), 8-shot CoT.
+- KLD harness: `llama-perplexity` (`-c 512 -b 512 --chunks 4 -fa off`, `kld_mix_27b.txt`, no `--imatrix`) against frozen `ref_27b_bf16.kld` (`sha256 8ebd93e…`).
+- Speed harness: `llama-completion` on 2 fixed 8-shot GSM8K prompts (`--ignore-eos -n 512 -c 4096 -fa on --fit off -ngl 99 -t 8 --temp 0`), uniform RTX 4090 @ 230 W (`66/66` GPU layers, CUDA Graphs reused 509 / 0 reallocs).
+- Uncapped GSM8K sanity (`-n -1 -r "\nQ:" -c 16384`): 11/12 variants scored `10/10` (only stock `Q2_K` scored `9/10`; max generation ≤ 759 tokens).
+- KV-cache Hadamard rotation: upstream ggml 1.2.0 (PR #21038 / #23615) automatically enables CUDA FWHT KV-cache rotation alongside RQ weights when using `--cache-type-k/v q8_0` (or `q4_0`).
 
 ### Format selection
 
 - **RQ2_K_L** — fastest RQ decode and smallest RQ file (12.6 GB); choose when speed/VRAM dominate.
 - **RQ3_K_L** — 14.8 GB middle tier; best size/quality balance.
-- **RQ4_K_L** — lowest KLD and highest SameTop of the RQ family (17.9 GB); choose for fidelity.
+- **RQ4_K_L** — lowest Mean KLD and p99 of the RQ family (17.9 GB); choose for fidelity.
 - **RQFP4** — 17.9 GB, fastest 4-bit-class RQ decode; choose when speed matters more than Q5-class KLD.
 
 ---
