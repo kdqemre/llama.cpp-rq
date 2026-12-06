@@ -68,7 +68,6 @@ RQ rotates every 32-weight sub-block with a **signed** WHT — a per-lane sign d
 
 $$\mathbf{x}' = \frac{1}{\sqrt{32}} H_{32} D \mathbf{x}$$
 
-$$\|\mathbf{x}'\| = \|\mathbf{x}\|$$
 
 $$\lVert \mathbf{x}' \rVert_2 = \lVert \mathbf{x} \rVert_2$$
 
