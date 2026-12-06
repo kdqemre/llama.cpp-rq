@@ -1,4 +1,3 @@
-
 # RQ — Rotated Quantization for llama.cpp
 
 
@@ -115,7 +114,8 @@ All rows: `Qwen3.8-27B-BF16`, this tree at `6505e490c`, `kld_mix_27b.txt`, `-c 5
 | Q5_K_M | 19.53 GB | 5.72 | .0142 | .249 | .544 | 1.060 | 96.28 | 2.4655 | 8/10 | 31.29/30.38 | — |
 | RQFP4 | 17.9 GB | 5.24 | .0546 | 1.031 | 2.679 | 4.684 | 93.92 | 2.4508 | 10/10 | 42.34/41.48 | +.0404 |
 
-<img width="399" height="84" alt="Ekran Görüntüsü - 2026-12-06 15-06-16" src="https://github.com/user-attachments/assets/8fcd5575-d196-4ac2-b025-1c8abdfc277c" />
+<img width="2752" height="1536" alt="KLD" src="https://github.com/user-attachments/assets/5eb7311e-1bfa-44c4-b5bd-fde88d5fc219" />
+
 
 
 Against `Q4_K_M` (16.80 GB), `RQFP4` (17.9 GB) lowers Mean KLD by `−0.0186` (`−25.4%`) and `p99` by `−29.7%` while decoding `+20.0%` faster (42.34 vs 35.29 t/s median); `Q5_K_M` (19.53 GB) achieves lower KLD at higher VRAM and lower decode speed.
