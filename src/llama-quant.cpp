@@ -538,6 +538,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         }
         return GGML_TYPE_RQFP4;
     }
+    // RQ3_K_L (R2-RQ4): the quantizable SSM projections are part of the RQ4 layer set.
+    if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L && (
+            name.find(".ssm_alpha.weight") != std::string::npos ||
+            name.find(".ssm_beta.weight")  != std::string::npos ||
+            name.find(".ssm_out.weight")   != std::string::npos)) {
+        return GGML_TYPE_RQ4;
+    }
 
     auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
         return i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2;
@@ -700,7 +707,8 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M) { new_type = qs.i_attention_wv < 2 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = GGML_TYPE_Q5_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L) { new_type = GGML_TYPE_Q6_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L || ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) { new_type = GGML_TYPE_Q5_K; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) { new_type = GGML_TYPE_RQ4; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) { new_type = GGML_TYPE_Q5_K; }
         else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS) && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q5_K; }
         else if ((ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M) &&
                 use_more_bits(qs.i_attention_wv, qs.n_attention_wv)) { new_type = GGML_TYPE_Q6_K; }
@@ -744,7 +752,8 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = arch == LLM_ARCH_FALCON ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L) { new_type = arch == LLM_ARCH_FALCON ? GGML_TYPE_Q5_K : GGML_TYPE_Q6_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L || ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) { new_type = GGML_TYPE_Q5_K; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) { new_type = GGML_TYPE_RQ4; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) { new_type = GGML_TYPE_Q5_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M) {
             if (arch == LLM_ARCH_FALCON) {
                 new_type = i_layer < n_layer / 16 ? GGML_TYPE_Q6_K : use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K;
@@ -788,14 +797,16 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     else if (category == TENSOR_CATEGORY_ATTENTION_QKV) {
         if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L || ftype == LLAMA_FTYPE_MOSTLY_IQ3_M) { new_type = GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_RQ4_K_L) { new_type = GGML_TYPE_Q5_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L || ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) { new_type = GGML_TYPE_Q4_K; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) { new_type = GGML_TYPE_RQ4; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_RQ2_K_L) { new_type = GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M) { new_type = GGML_TYPE_Q5_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M) { new_type = GGML_TYPE_Q6_K; }
     }
     else if (category == TENSOR_CATEGORY_FFN_GATE) {
         auto info = layer_info(qs.i_ffn_gate, qs.n_ffn_gate, name.c_str());
         int i_layer = info.first, n_layer = info.second;
-        if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS && i_layer >= n_layer / 8 && i_layer < 7 * n_layer / 8) { new_type = GGML_TYPE_IQ3_XXS; }
+        if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L) { new_type = GGML_TYPE_RQ4; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS && i_layer >= n_layer / 8 && i_layer < 7 * n_layer / 8) { new_type = GGML_TYPE_IQ3_XXS; }
 
         ++qs.i_ffn_gate;
     }

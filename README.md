@@ -6,7 +6,7 @@
 | type | ggml ftype | block layout | nominal | measured @ Qwen3.8-27B |
 |---|---:|---|---:|---:|
 | `RQ2_K_L` | 49 | 80 B / 256 weights | 2.50 bpw | **3.70 bpw, 12.6 GB** |
-| `RQ3_K_L` | 48 | 112 B / 256 weights | 3.50 bpw | **4.33 bpw, 14.8 GB** |
+| `RQ3_K_L` | 48 | 112 B / 256 weights | 3.50 bpw | **4.29 bpw, 14.65 GB** |
 | `RQ4_K_L` | 47 | 144 B / 256 weights (byte-identical to `block_q4_K`) | 4.50 bpw | **5.25 bpw, 17.9 GB** |
 | `RQFP4` | 50 | 40 B / 64 weights | 5.00 bpw | **5.24 bpw, 17.9 GB** |
 
@@ -116,18 +116,20 @@ KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd
 
 | Format | Size (GB) | BPW | Mean KLD | p99 | SameTop % | PPL | Prefill (t/s) | Decode (t/s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Q2_K | 10.865 | 3.1781 | .409878 | 4.52418 | 80.392 | 3.4639 | 1774.67 | **64.31** |
-| RQ2 @ Q2_K | 10.647 | 3.1143 | .377594 | 4.03052 | 81.569 | 3.2808 | **2118.54** | 57.45 |
-| RQ2_K_L | 12.646 | 3.6999 | .351795 | 3.67609 | 82.451 | 3.1842 | **2137.49** | 53.50 |
-| Q3_K_M | 13.501 | 3.9500 | .144594 | 2.78454 | 89.706 | 2.6622 | **2051.10** | **52.03** |
-| RQ3 @ Q3_K_M | 13.634 | 3.9892 | .129355 | 1.73352 | 90.392 | 2.7682 | **2059.59** | 46.94 |
-| RQ3_K_L | 14.786 | 4.3263 | .115357 | 1.76825 | 91.765 | 2.7779 | **2015.82** | 43.81 |
-| Q4_K_M | 16.811 | 4.9193 | .073202 | 1.46626 | 93.627 | 2.5899 | **2149.60** | **45.70** |
-| RQ4 @ Q4_K_M | 16.811 | 4.9193 | .045422 | .71881 | 95.196 | 2.4103 | **2085.57** | 44.71 |
-| Q4_K @ RQ4_K_L | 17.948 | 5.2523 | .057536 | 1.12935 | 94.510 | 2.5672 | **2103.87** | 42.61 |
-| RQ4_K_L | 17.948 | 5.2523 | .042148 | .70125 | 94.902 | 2.4035 | **1953.16** | 39.94 |
-| RQFP4 | 17.892 | 5.2358 | .054580 | 1.03084 | 93.922 | 2.4508 | **2077.30** | 43.50 |
-| Q5_K_M | 19.536 | 5.7172 | .014177 | .24908 | 96.275 | 2.4655 | **2017.32** | 39.72 |
+| Q2_K | 10.865 | 3.1781 | .409878 | 4.52418 | 80.392 | 3.4639 | 1774.67 | 64.31 |
+| RQ2 @ Q2_K | 10.647 | 3.1143 | .377594 | 4.03052 | 81.569 | 3.2808 | 2118.54 | 57.45 |
+| RQ2_K_L | 12.646 | 3.6999 | .351795 | 3.67609 | 82.451 | 3.1842 | 2137.49 | 53.50 |
+| Q3_K_M | 13.501 | 3.9500 | .144594 | 2.78454 | 89.706 | 2.6622 | 2051.10 | 52.03 |
+| RQ3 @ Q3_K_M | 13.634 | 3.9892 | .129355 | 1.73352 | 90.392 | 2.7682 | 2059.59 | 46.94 |
+| RQ3_K_L | 14.652 | 4.2870 | .104960 | 1.73016 | 92.059 | 2.6435 | 1938.90¹ | 44.09¹ |
+| Q4_K_M | 16.811 | 4.9193 | .073202 | 1.46626 | 93.627 | 2.5899 | 2149.60 | 45.70 |
+| RQ4 @ Q4_K_M | 16.811 | 4.9193 | .045422 | .71881 | 95.196 | 2.4103 | 2085.57 | 44.71 |
+| Q4_K @ RQ4_K_L | 17.948 | 5.2523 | .057536 | 1.12935 | 94.510 | 2.5672 | 2103.87 | 42.61 |
+| RQ4_K_L | 17.948 | 5.2523 | .042148 | .70125 | 94.902 | 2.4035 | 1953.16 | 39.94 |
+| RQFP4 | 17.892 | 5.2358 | .054580 | 1.03084 | 93.922 | 2.4508 | 2077.30 | 43.50 |
+| Q5_K_M | 19.536 | 5.7172 | .014177 | .24908 | 96.275 | 2.4655 | 2017.32 | 39.72 |
+
+¹ Updated `RQ3_K_L` (`R2-RQ4`) speed was measured under the identical `2×512` GSM8K harness at `223 W` (`+4.0%` prefill and `+9.5%` decode over the previous `RQ3_K_L` baseline `1864.2 / 40.28 t/s` measured in the same `223 W` window; `10/10` uncapped GSM8K). The other 11 rows were measured at `230 W`.
 
 </details>
 
@@ -146,7 +148,7 @@ KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd
 ### Format selection
 
 - **RQ2_K_L** — fastest RQ decode and smallest RQ file (12.6 GB); choose when speed/VRAM dominate.
-- **RQ3_K_L** — 14.8 GB middle tier; best size/quality balance.
+- **RQ3_K_L** — 14.65 GB middle tier; best size/quality balance.
 - **RQ4_K_L** — lowest Mean KLD and p99 of the RQ family (17.9 GB); choose for fidelity.
 - **RQFP4** — 17.9 GB, fastest 4-bit-class RQ decode; choose when speed matters more than Q5-class KLD.
 
@@ -167,11 +169,11 @@ The actual tensor routing in `src/llama-quant.cpp` is:
 | Recipe | token_embd | attn_v / attn_qkv | attn_output | ffn_down | output | bulk |
 |---|---|---|---|---|---|---|
 | RQ2_K_L | RQ3 | Q5_K | RQ4 | Q5_K | Q6_K | RQ2 |
-| RQ3_K_L | RQ4 | Q5_K | RQ4 | Q5_K | Q6_K | RQ3 |
+| RQ3_K_L | RQ4 | RQ4 | RQ4 | RQ4 | Q6_K | RQ3 |
 | RQ4_K_L | RQ4 | Q6_K | Q5_K | Q6_K | Q6_K | RQ4 |
 | RQFP4 | Q6_K | RQFP4 | RQFP4 | RQFP4 | Q6_K | RQFP4 |
 
-RQFP4 also keeps every quantizable `.ssm_*` tensor at Q6_K.
+RQ3_K_L also routes ffn_gate and quantizable .ssm_* tensors to RQ4 (using zero Q5_K tensors); RQFP4 keeps every quantizable .ssm_* tensor at Q6_K.
 
 > **imatrix:** RQ2/RQ3/RQ4/RQFP4 ignore the importance matrix (no rotated-domain weighting exists yet); `--imatrix` prints a warning and leaves the RQ tensor payloads unchanged. Non-RQ tensors in the same recipe still honor it. WHT-space imatrix CD was evaluated and rejected (no zero-regression win).
 
