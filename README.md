@@ -138,7 +138,7 @@ KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd
 ### Provenance and validation
 
 - Base tree: upstream `4066b9d40`; ggml 1.2.0; the shipped RQ tree is `6505e490c`.
-- E2: `mmvq_two_rows_ncols1` now covers **RQ2, RQ3, and RQ4**; 27B decode gains: RQ2 **+6.7% median / +5.4% aggregate**, RQ3_K_L **+6.61%**, RQ4_K_L **+6.18%** (same-file A/B at 150 W, bit-identical quality, 0 register spills on `sm_89`).
+- E2: `mmvq_two_rows_ncols1` now covers **RQ2, RQ3, and RQ4**. At the verified **223 W** interleaved A-B-A-B audit, same-file 27B decode gains are RQ3_K_L **+4.38%** (`44.92 → 46.89 t/s`) and RQ4_K_L **+2.08%** (`40.36 → 41.20 t/s`), with bit-identical KLD/PPL, `0.8B` neutral, and 0 register spills on `sm_89`. The earlier **+6.61% / +6.18%** figures were measured under a **150 W** power cap (RQ2: **+6.7% median / +5.4% aggregate**).
 - Build: `cmake -S . -B build_cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_FA=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_CURL=OFF`; `ctest -R 'test-rq|test-quantize-fns'` **7/7**.
 - KLD harness: `llama-perplexity` (`-c 512 -b 512 --chunks 4 -fa off`, `kld_mix_27b.txt`, no `--imatrix`) against frozen `ref_27b_bf16.kld` (`sha256 8ebd93e…`).
 - Speed harness: `llama-completion` on 2 fixed 8-shot GSM8K prompts (`--ignore-eos -n 512 -c 4096 -fa on --fit off -ngl 99 -t 8 --temp 0`), uniform RTX 4090 @ 230 W (`66/66` GPU layers, CUDA Graphs reused 509 / 0 reallocs).
