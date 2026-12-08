@@ -672,6 +672,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
         case GGML_TYPE_RQ2:
         case GGML_TYPE_RQ3:
         case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQFP4:
             return true;
         default:
             return false;
