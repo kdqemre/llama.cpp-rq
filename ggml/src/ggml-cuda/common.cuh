@@ -1233,6 +1233,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_RQFP4> {
     static constexpr int qk = QK_RQFP4;
     static constexpr int qr = QR_RQFP4;
     static constexpr int qi = QI_RQFP4;
+    static constexpr int bs = sizeof(block_rqfp4);
 };
 
 template<>
@@ -1271,6 +1272,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_RQ3> {
     static constexpr int qk = QK_K;       // 256
     static constexpr int qr = QR4_K;      // same dot geometry as Q4_K/RQ4
     static constexpr int qi = QI4_K;
+    static constexpr int bs = sizeof(block_rq3);
 };
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_RQ2> {
