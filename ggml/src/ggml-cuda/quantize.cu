@@ -825,7 +825,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool wmma, bool nvfp4_order>
 static __global__ void quantize_mmq_few_q8_1(
         const src_t * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int ne1, const int ne2, const bool rq4_rotate, const bool rq3_signs) {
+        const int ne1, const int ne2, const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs) {
     ggml_cuda_pdl_lc();
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
     int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
@@ -860,6 +860,11 @@ static __global__ void quantize_mmq_few_q8_1(
             xi.y *= ggml_cuda_rq3_signs_dev[(i0+1) & 31];
             xi.z *= ggml_cuda_rq3_signs_dev[(i0+2) & 31];
             xi.w *= ggml_cuda_rq3_signs_dev[(i0+3) & 31];
+        } else if (rq2_signs) {
+            xi.x *= ggml_cuda_rq2_signs_dev[(i0+0) & 31];
+            xi.y *= ggml_cuda_rq2_signs_dev[(i0+1) & 31];
+            xi.z *= ggml_cuda_rq2_signs_dev[(i0+2) & 31];
+            xi.w *= ggml_cuda_rq2_signs_dev[(i0+3) & 31];
         } else {
             xi.x *= ggml_cuda_rq4_signs_dev[(i0+0) & 31];
             xi.y *= ggml_cuda_rq4_signs_dev[(i0+1) & 31];
@@ -993,7 +998,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
 
 template <bool wmma, typename src_t>
 static void quantize_mmq_few_q8_1_launch(
-        const src_t * x, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const bool rq4_rotate, const bool rq3_signs, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const src_t * x, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(ne00 % QK_K == 0);
     GGML_ASSERT(!nvfp4_order || (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 && !wmma));
@@ -1005,18 +1010,18 @@ static void quantize_mmq_few_q8_1_launch(
     if constexpr (!wmma) {
         if (nvfp4_order) {
             ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, false, true>, launch_params,
-                x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, rq4_rotate, rq3_signs);
+                x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, rq4_rotate, rq3_signs, rq2_signs);
             return;
         }
     }
     switch (ds_layout) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, wmma, false>, launch_params,
-                x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, rq4_rotate, rq3_signs);
+                x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, rq4_rotate, rq3_signs, rq2_signs);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, wmma, false>, launch_params,
-                x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, rq4_rotate, rq3_signs);
+                x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, rq4_rotate, rq3_signs, rq2_signs);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -1178,14 +1183,15 @@ void quantize_mmq_few_f16_cuda(
 }
 
 void quantize_mmq_few_q8_1_cuda(
-        const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const bool rq4_rotate, const bool rq3_signs, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     if (rq4_rotate) {
         if (rq3_signs) ggml_cuda_rq3_init_signs();
+        else if (rq2_signs) ggml_cuda_rq2_init_signs();
         else           ggml_cuda_rq4_init_signs();
     }
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_mmq_few_q8_1_launch<false>(x_t, vy, ds_layout, nvfp4_order, rq4_rotate, rq3_signs, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
+        quantize_mmq_few_q8_1_launch<false>(x_t, vy, ds_layout, nvfp4_order, rq4_rotate, rq3_signs, rq2_signs, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
     });
 }
 
@@ -1193,7 +1199,7 @@ void quantize_mmq_few_wmma_q8_1_cuda(
         const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_mmq_few_q8_1_launch<true>(x_t, vy, ds_layout, /*nvfp4_order =*/ false, /*rq4_rotate =*/ false, /*rq3_signs =*/ false, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
+        quantize_mmq_few_q8_1_launch<true>(x_t, vy, ds_layout, /*nvfp4_order =*/ false, /*rq4_rotate =*/ false, /*rq3_signs =*/ false, /*rq2_signs =*/ false, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
     });
 }
 
