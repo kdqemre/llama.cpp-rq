@@ -7603,6 +7603,7 @@ class GGMLQuantizationType(IntEnum):
     RQ3     = 48
     RQ2     = 49
     RQFP4   = 50
+    RQ3P16  = 148
     IQ2_XXS = 16
     IQ2_XS  = 17
     IQ3_XXS = 18
@@ -7863,6 +7864,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.RQ3:     (256, 2 + 2 + 12 + QK_K // 8 + QK_K // 4),  # dm(4)+scales(12)+hmask(32)+qs(64) = 112 B
     GGMLQuantizationType.RQ2:     (256, 2 + 2 + 12 + QK_K // 4),   # dm(4)+scales(12)+qs(64) = 80 B
     GGMLQuantizationType.RQFP4:   (64, 40),   # dm(4)+dmin(4)+qs(32) = 40 B
+    GGMLQuantizationType.RQ3P16:  (256, 124), # block_rq3p16: 124 B / 256 = 3.875 bpw
     GGMLQuantizationType.IQ2_XXS: (256, 2 + QK_K // 4),
     GGMLQuantizationType.IQ2_XS:  (256, 2 + QK_K // 4 + QK_K // 32),
     GGMLQuantizationType.IQ3_XXS: (256, 2 + QK_K // 4 + QK_K // 8),

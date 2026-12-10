@@ -5516,7 +5516,12 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         return false;
     }
 
-    if (nbytes % ggml_type_size(type) != 0) {
+    const size_t type_size = ggml_type_size(type);
+    if (type_size == 0) {
+        return false;
+    }
+
+    if (nbytes % type_size != 0) {
         fprintf(stderr, "%s: invalid size %zu for type %s (type size = %zu)\n", __func__, nbytes, ggml_type_name(type), ggml_type_size(type));
         return false;
     }
@@ -5710,6 +5715,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_rq2, data, nb, d, dmin);
             } break;
+        case GGML_TYPE_RQ3P16:
+            { VALIDATE_ROW_DATA_DM_F16_IMPL(block_rq3p16, data, nb, d, dmin); } break;
         case GGML_TYPE_Q5_K:
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_q5_K, data, nb, d, dmin);
@@ -6448,6 +6455,78 @@ size_t quantize_rq2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, i
 }
 
 
+
+// ===========================================================================
+// RQ3P16: H32 WHT with 16-element affine scale/min groups, 6-bit sc/m.
+// ===========================================================================
+
+static inline uint8_t rq3p16_get6(const uint8_t * s, int idx) {
+    const int bit = idx * 6, byte = bit >> 3, off = bit & 7;
+    uint32_t v = s[byte];
+    if (byte + 1 < 24) v |= (uint32_t) s[byte + 1] << 8;
+    if (byte + 2 < 24) v |= (uint32_t) s[byte + 2] << 16;
+    if (byte + 3 < 24) v |= (uint32_t) s[byte + 3] << 24;
+    return (uint8_t) ((v >> off) & 63);
+}
+static inline void rq3p16_set6(uint8_t * s, int idx, uint8_t v) {
+    const int bit = idx * 6, byte = bit >> 3, off = bit & 7;
+    uint32_t cur = s[byte];
+    if (byte + 1 < 24) cur |= (uint32_t) s[byte + 1] << 8;
+    if (byte + 2 < 24) cur |= (uint32_t) s[byte + 2] << 16;
+    if (byte + 3 < 24) cur |= (uint32_t) s[byte + 3] << 24;
+    cur = (cur & ~(63u << off)) | ((uint32_t) v << off);
+    s[byte] = (uint8_t) cur;
+    if (byte + 1 < 24) s[byte + 1] = (uint8_t) (cur >> 8);
+    if (byte + 2 < 24) s[byte + 2] = (uint8_t) (cur >> 16);
+    if (byte + 3 < 24) s[byte + 3] = (uint8_t) (cur >> 24);
+}
+static inline void rq3p16_scale_min(const block_rq3p16 * x, int g, uint8_t * sc, uint8_t * m) {
+    *sc = rq3p16_get6(x->scales, g);
+    *m  = rq3p16_get6(x->scales, 16 + g);
+}
+void quantize_row_rq3p16_ref(const float * GGML_RESTRICT x, block_rq3p16 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_RQP16 == 0);
+    const int nb=(int)(k/QK_RQP16), nsub=QK_RQP16/16;
+    uint8_t L[QK_RQP16], Laux[16]; float weights[16],mins[16],scales[16],rot[QK_RQP16];
+    for(int i=0;i<nb;i++) {
+        float max_scale=0,max_min=0;
+        for(int g=0;g<QK_RQP16;g+=32) rq3_rht_forward(x+g,rot+g);
+        for(int j=0;j<nsub;j++) {
+            const float *r=rot+16*j; float sx=0; for(int l=0;l<16;l++) sx+=r[l]*r[l];
+            const float av=sqrtf(sx/16); for(int l=0;l<16;l++) weights[l]=av+fabsf(r[l]);
+            scales[j]=make_qkx2_quants(16,7,r,weights,L+16*j,&mins[j],Laux,-1.f,0.1f,20,false);
+            max_scale=MAX(max_scale,scales[j]); max_min=MAX(max_min,mins[j]);
+        }
+        const float inv_scale=max_scale>0?63.f/max_scale:0.f, inv_min=max_min>0?63.f/max_min:0.f;
+        memset(y[i].scales,0,sizeof(y[i].scales));
+        for(int j=0;j<nsub;j++){rq3p16_set6(y[i].scales,j,MIN(63,nearest_int(inv_scale*scales[j])));rq3p16_set6(y[i].scales,16+j,MIN(63,nearest_int(inv_min*mins[j])));}
+        y[i].d=GGML_FP32_TO_FP16(max_scale/63.f); y[i].dmin=GGML_FP32_TO_FP16(max_min/63.f);
+
+        for(int j=0;j<nsub;j++) {
+            uint8_t sc,m; rq3p16_scale_min(&y[i],j,&sc,&m);
+            const float d1=GGML_FP16_TO_FP32(y[i].d)*sc, dm=GGML_FP16_TO_FP32(y[i].dmin)*m;
+            if(!d1) for(int l=0;l<16;l++) L[16*j+l]=0;
+            else for(int l=0;l<16;l++) L[16*j+l]=MAX(0,MIN(7,nearest_int((rot[16*j+l]+dm)/d1)));
+        }
+        memset(y[i].qs,0,sizeof(y[i].qs)); memset(y[i].hmask,0,sizeof(y[i].hmask));
+        for(int ii=0;ii<QK_RQP16;ii++){const uint8_t lv=L[ii];y[i].qs[ii/4]|=(lv&3)<<(2*(ii&3));y[i].hmask[ii/8]|=((lv>>2)&1)<<(ii&7);}
+        x+=QK_RQP16;
+    }
+}
+void dequantize_row_rq3p16(const block_rq3p16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k%QK_RQP16==0);
+    for(int i=0;i<k/QK_RQP16;i++){
+        const float d=GGML_FP16_TO_FP32(x[i].d),mn=GGML_FP16_TO_FP32(x[i].dmin);
+        for(int j=0;j<QK_RQP16;j+=32){float sub[32];
+            for(int h=0;h<2;h++){uint8_t sc,m;rq3p16_scale_min(&x[i],j/16+h,&sc,&m);const float d1=d*sc,m1=mn*m;
+                for(int l=0;l<16;l++)sub[16*h+l]=d1*rq3_get_level(j+16*h+l,x[i].qs,x[i].hmask)-m1;}
+            rq3_rht_inverse(sub,sub);for(int l=0;l<32;l++)*y++=sub[l];}
+    }
+}
+size_t quantize_rq3p16(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix) {
+    (void)imatrix;assert(n_per_row%QK_RQP16==0);quantize_row_rq3p16_ref(src,dst,(int64_t)nrow*n_per_row);
+    return nrow*ggml_row_size(GGML_TYPE_RQ3P16,n_per_row);
+}
 
 // RQFP4 functions restored from the fork (upstream added F8_E4M3 in the same locations).
 

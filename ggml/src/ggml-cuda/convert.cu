@@ -497,6 +497,34 @@ static void dequantize_row_rq2_cuda(const void * vx, dst_t * y, const int64_t k,
     dequantize_block_rq2<<<nb, 32, 0, stream>>>(vx, y);
 }
 
+static __device__ __forceinline__ uint8_t rq3p16_dget6(const uint8_t * s, int idx) {
+    const int bit = idx * 6, byte = bit >> 3, off = bit & 7;
+    uint32_t v = s[byte];
+    if (byte + 1 < 24) v |= (uint32_t) s[byte + 1] << 8;
+    if (byte + 2 < 24) v |= (uint32_t) s[byte + 2] << 16;
+    if (byte + 3 < 24) v |= (uint32_t) s[byte + 3] << 24;
+    return (uint8_t) ((v >> off) & 63);
+}
+static __device__ __forceinline__ void rq3p16_dscale_min(const block_rq3p16 * x, int g, uint8_t & sc, uint8_t & m) {
+    sc = rq3p16_dget6(x->scales, g);
+    m  = rq3p16_dget6(x->scales, 16 + g);
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_rq3p16(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x; const block_rq3p16 * x = (const block_rq3p16 *)vx + i;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int gi = 32*warp + lane; const int g = gi >> 4;
+    uint8_t sc, m; rq3p16_dscale_min(x, g, sc, m);
+    const int lv = ((x->qs[gi/4] >> (2*(gi&3))) & 3) | (((x->hmask[gi/8] >> (gi&7)) & 1) << 2);
+    float val = __low2float(x->dm) * sc * lv - __high2float(x->dm) * m;
+    for (int step=1; step<32; step<<=1) { float o=__shfl_xor_sync(0xFFFFFFFF,val,step,32); val=(lane&step)?(o-val):(o+val); }
+    yy[i*QK_RQP16 + gi] = (dst_t)(val * ggml_cuda_rq3_signs_dev[lane] * 0.1767766952966369f);
+}
+template<typename dst_t>
+static void dequantize_row_rq3p16_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    ggml_cuda_rq3_init_signs(); dequantize_block_rq3p16<<<k/QK_RQP16,256,0,stream>>>(vx,y);
+}
 template<typename dst_t>
 static void dequantize_row_q5_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
@@ -779,6 +807,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_rq3_cuda;
         case GGML_TYPE_RQ2:
             return dequantize_row_rq2_cuda;
+        case GGML_TYPE_RQ3P16:
+            return dequantize_row_rq3p16_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
@@ -849,6 +879,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_rq3_cuda;
         case GGML_TYPE_RQ2:
             return dequantize_row_rq2_cuda;
+        case GGML_TYPE_RQ3P16:
+            return dequantize_row_rq3p16_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
@@ -916,6 +948,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_rq3_cuda;
         case GGML_TYPE_RQ2:
             return dequantize_row_rq2_cuda;
+        case GGML_TYPE_RQ3P16:
+            return dequantize_row_rq3p16_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:

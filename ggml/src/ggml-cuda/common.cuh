@@ -1225,7 +1225,8 @@ struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
 
 static constexpr bool ggml_cuda_is_rq_type(const enum ggml_type type) {
     return type == GGML_TYPE_RQ2 || type == GGML_TYPE_RQ3 ||
-           type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQFP4;
+           type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQFP4 ||
+           type == GGML_TYPE_RQ3P16;
 }
 
 template<>
@@ -1279,6 +1280,13 @@ struct ggml_cuda_type_traits<GGML_TYPE_RQ2> {
     static constexpr int qk = QK_K;       // 256
     static constexpr int qr = QR4_K;      // same dot geometry as Q4_K/RQ4/RQ3
     static constexpr int qi = QI4_K;
+};
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_RQ3P16> {
+    static constexpr int qk = QK_RQP16;
+    static constexpr int qr = QR4_K;      // MMVQ geometry: same dot layout as RQ3/RQ4
+    static constexpr int qi = QI4_K;
+    static constexpr int bs = sizeof(block_rq3p16);
 };
 
 template<>

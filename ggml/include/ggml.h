@@ -264,7 +264,8 @@ extern "C" {
         GGML_TYPE_RQ3 = 48, // Rotated Quant 3-bit Large with WHT + 3-bit scale+min (3.5 bpw)
         GGML_TYPE_RQ2 = 49, // Rotated Quant 2-bit Large with WHT + scale+min (2.5 bpw)
         GGML_TYPE_RQFP4 = 50, // Rotated FP4: uniform 16-level with per-32 FP16 scale/min (WHT); 40 B / 64 = 5.0 bpw
-        GGML_TYPE_COUNT   = 51,
+        GGML_TYPE_RQ3P16 = 148, // H32 + per-16 affine 3-bit (6-bit sc/m): 124 B/256 = 3.875 bpw (offset from RQ3 to avoid collisions)
+        GGML_TYPE_COUNT   = 149, // must stay greater than every type id
     };
 
     // [TAG_GGML_PREC]

@@ -618,6 +618,70 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 #define VDR_Q5_K_Q8_1_MMQ  8
 
 // contiguous v/x values
+// 6-bit fields of the 24 byte little-endian bitstream: the scale of group g at
+// bit 6*g, the min at bit 6*g + 96 (= word +3, same offset). Aligned 32-bit reads
+// with funnel shifts; the min of g=15 only needs 0 bits of s[6], which reads
+// hmask[0..3] and thus stays inside the 124 byte block.
+static __device__ __forceinline__ void rq3p16_dscale_min(const block_rq3p16 * x, int g, uint8_t & sc, uint8_t & m) {
+    const uint32_t * s = (const uint32_t *) x->scales;
+    const int bit = 6*g, w = bit >> 5, off = bit & 31;
+    sc = (uint8_t) (__funnelshift_r(s[w],     s[w + 1], off) & 63u);
+    m  = (uint8_t) (__funnelshift_r(s[w + 3], s[w + 4], off) & 63u);
+}
+
+static __device__ __forceinline__ float vec_dot_rq3p16_q8_1_rot(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_rq3p16 * bq = (const block_rq3p16 *) vbq + kbx;
+
+    const float d    = __low2float(bq->dm);
+    const float dmin = __high2float(bq->dm);
+
+    const int t    = iqs / 2;       // 0..15
+    const int isub = t >> 1;        // sub-block 0..7 (== q8_1 block index)
+    const int half = t & 1;         // which 16-elem half of the sub-block
+
+    // Activation: bq8_1[isub].qs[half*16..] = 4 int32 (16 rotated int8).
+    const int * aq = (const int *)(bq8_1[isub].qs + half * 16);
+    const float d_act = __low2float(bq8_1[isub].ds);
+
+    // Weight flat 3-bit levels for the 16 elements of this chunk.
+    const int gi_base = 16 * t;
+    // One aligned load for the 4 two-bit-low bytes and one for the 2 high-bit bytes
+    // (qs is at offset 60 of the 124 byte block, hmask at 28).
+    const uint32_t qw = *(const uint32_t *) (bq->qs    + gi_base/4);
+    const uint32_t hw = *(const uint16_t *) (bq->hmask + gi_base/8);
+    const uint32_t q0 = qw & 0xFF, q1 = (qw >> 8) & 0xFF, q2 = (qw >> 16) & 0xFF, q3 = qw >> 24;
+    const uint32_t h01 = hw & 0xFF;             // high bits, elements gi_base+0..7
+    const uint32_t h23 = hw >> 8;               // high bits, elements gi_base+8..15
+
+#define RQ3_LVL(qk, j, hb, bit) ((((qk) >> (2*(j))) & 3u) | ((((hb) >> (bit)) & 1u) << 2))
+    // wk byte-lane j = level for element gi_base + 4k + j.
+    const int w0 = (int)(RQ3_LVL(q0,0,h01,0)       | (RQ3_LVL(q0,1,h01,1) << 8)  | (RQ3_LVL(q0,2,h01,2) << 16) | (RQ3_LVL(q0,3,h01,3) << 24));
+    const int w1 = (int)(RQ3_LVL(q1,0,h01,4)       | (RQ3_LVL(q1,1,h01,5) << 8)  | (RQ3_LVL(q1,2,h01,6) << 16) | (RQ3_LVL(q1,3,h01,7) << 24));
+    const int w2 = (int)(RQ3_LVL(q2,0,h23,0)       | (RQ3_LVL(q2,1,h23,1) << 8)  | (RQ3_LVL(q2,2,h23,2) << 16) | (RQ3_LVL(q2,3,h23,3) << 24));
+    const int w3 = (int)(RQ3_LVL(q3,0,h23,4)       | (RQ3_LVL(q3,1,h23,5) << 8)  | (RQ3_LVL(q3,2,h23,6) << 16) | (RQ3_LVL(q3,3,h23,7) << 24));
+#undef RQ3_LVL
+
+    // dot1 = <L, rotated_q8> (scale term); the min term comes from ds.y (the
+    // rotated block sum written by the prep kernel), applied only by the
+    // half==0 thread of each sub-block (the warp reduce totals it once).
+    int dot1 = ggml_cuda_dp4a(w0, aq[0], 0);
+    dot1     = ggml_cuda_dp4a(w1, aq[1], dot1);
+    dot1     = ggml_cuda_dp4a(w2, aq[2], dot1);
+    dot1     = ggml_cuda_dp4a(w3, aq[3], dot1);
+
+    uint8_t sc, m; rq3p16_dscale_min(bq, t, sc, m);
+
+    // min term from ds.y (the prep-written rotated block sum), carried only by
+    // the half==0 thread; the warp reduce totals it once per sub-block. (v50.19)
+    int dot2 = ggml_cuda_dp4a(0x01010101, aq[0], 0);
+    dot2     = ggml_cuda_dp4a(0x01010101, aq[1], dot2);
+    dot2     = ggml_cuda_dp4a(0x01010101, aq[2], dot2);
+    dot2     = ggml_cuda_dp4a(0x01010101, aq[3], dot2);
+    return d * d_act * sc * (float) dot1 - dmin * d_act * m * (float) dot2;
+}
+
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const uint8_t * __restrict__ sc,
     const uint8_t * __restrict__ m, const half2 & dm5, const float * __restrict__ d8) {

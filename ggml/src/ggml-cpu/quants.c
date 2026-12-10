@@ -1466,6 +1466,19 @@ void ggml_vec_dot_rqfp4_f32(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+void ggml_vec_dot_rq3p16_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    assert(n % QK_RQP16 == 0); assert(nrc == 1); UNUSED(bs); UNUSED(bx); UNUSED(by);
+    float deq[QK_RQP16];
+    const int nb = n / QK_RQP16;
+    const float * y = (const float *) vy;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        dequantize_row_rq3p16((const block_rq3p16 *) vx + b, deq, QK_RQP16);
+        for (int i = 0; i < QK_RQP16; ++i) sum += deq[i] * y[b*QK_RQP16 + i];
+    }
+    *s = sum;
+}
+
 // Extern: RQ3 sign pattern (defined in ggml-quants.c, env RQ3_SIGNS).
 extern const float * rq3_signs_ptr(void);
 extern const float RQ3_SIGNS[32];

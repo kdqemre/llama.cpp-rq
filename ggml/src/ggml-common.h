@@ -395,6 +395,19 @@ typedef struct {
 // 4 + 12 + 32 + 64 = 112 bytes (3.5 bpw). 16-byte aligned.
 static_assert(sizeof(block_rq3) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_RQ3/8 + QK_RQ3/4,
               "wrong rq3 block size/padding");
+#define QK_RQP16 QK_K
+// H32 + per-16 affine scale/min, 6-bit sc/m packed little-endian.
+typedef struct {
+    GGML_EXTENSION union {
+        struct { ggml_half d; ggml_half dmin; } GGML_COMMON_AGGR_S;
+        ggml_half2 dm;
+    } GGML_COMMON_AGGR_U;
+    uint8_t scales[24]; // 16x6-bit scale then 16x6-bit min, little-endian bitstream
+    uint8_t hmask[QK_RQP16/8];
+    uint8_t qs[QK_RQP16/4];
+} block_rq3p16;
+static_assert(sizeof(block_rq3p16) == 124, "wrong rq3p16-6 block size");
+
 // Rotated Quant 2-bit Large: 256-element superblock, WHT-rotated uniform 2-bit fit.
 // 8 sub-blocks of 32 elements, per-subblock scale+min (6-bit) via get_scale_min_k4.
 // weight = d*sc*L - dmin*m (rotated domain, L in 0..3) -> inverse WHT to natural domain.

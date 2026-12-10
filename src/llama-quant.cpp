@@ -478,6 +478,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_RQ3:    return GGML_TYPE_Q4_0;
         case GGML_TYPE_RQ4:
         case GGML_TYPE_RQFP4:  return GGML_TYPE_Q5_0;
+        case GGML_TYPE_RQ3P16: return GGML_TYPE_Q8_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
@@ -3545,7 +3546,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         for (const auto & tm : metadata) {
             switch (tm.target_type) {
                 case GGML_TYPE_RQ2:   used[0] = true; break;
-                case GGML_TYPE_RQ3:   used[1] = true; break;
+                case GGML_TYPE_RQ3:
+                case GGML_TYPE_RQ3P16: used[1] = true; break;
                 case GGML_TYPE_RQ4:
                 case GGML_TYPE_RQFP4: used[2] = true; break;
                 default: break;
@@ -3609,7 +3611,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 for (size_t i = 0; i < qs.ignored_types.size(); ++i) {
                     if (qs.ignored_types[i]) {
                         if (!barred.empty()) { barred += ", "; }
-                        barred += ggml_type_name((ggml_type)i);
+                        const char * tname = ggml_type_name((ggml_type)i);
+                        barred += tname ? tname : "(removed)";
                     }
                 }
 

@@ -84,6 +84,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
             // term, ds.y); the rq4-rotated quantizer stores it in the s field.
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q2_K:
+        case GGML_TYPE_RQ3P16:
             return MMQ_Q8_1_DS_LAYOUT_D2S6;
         case GGML_TYPE_Q3_K:
             return MMQ_Q8_1_DS_LAYOUT_D4;
@@ -238,7 +239,7 @@ struct ggml_cuda_mmq_config {
 #undef CASE
 
 static __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const ggml_type type_, const int J, const bool fallback, const int cc, const ggml_prec prec_src1) {
-    const ggml_type type = type_ == GGML_TYPE_RQ4 || type_ == GGML_TYPE_RQ3 || type_ == GGML_TYPE_RQ2 ? GGML_TYPE_Q4_K : type_ == GGML_TYPE_RQFP4 ? GGML_TYPE_NVFP4 : type_;
+    const ggml_type type = type_ == GGML_TYPE_RQ4 || type_ == GGML_TYPE_RQ3 || type_ == GGML_TYPE_RQ2 ? GGML_TYPE_Q4_K : type_ == GGML_TYPE_RQFP4 ? GGML_TYPE_NVFP4 : type_ == GGML_TYPE_RQ3P16 ? GGML_TYPE_Q2_K : type_;
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_GCN(cc)) {
             return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
@@ -277,7 +278,7 @@ static __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const ggml_type ty
 }
 
 static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_type type_, int J, bool fallback, ggml_prec prec_src1) {
-    const ggml_type type = type_ == GGML_TYPE_RQ4 || type_ == GGML_TYPE_RQ3 || type_ == GGML_TYPE_RQ2 ? GGML_TYPE_Q4_K : type_ == GGML_TYPE_RQFP4 ? GGML_TYPE_NVFP4 : type_;
+    const ggml_type type = type_ == GGML_TYPE_RQ4 || type_ == GGML_TYPE_RQ3 || type_ == GGML_TYPE_RQ2 ? GGML_TYPE_Q4_K : type_ == GGML_TYPE_RQFP4 ? GGML_TYPE_NVFP4 : type_ == GGML_TYPE_RQ3P16 ? GGML_TYPE_Q2_K : type_;
 #ifdef GGML_USE_HIP
 #ifdef GCN
     return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
@@ -670,6 +671,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
                     ggml_cuda_mmq_vec_dot_q2_K_q8_1_dp4a<type, J, fallback>,
                     ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
+            case GGML_TYPE_RQ3P16:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_Q2_K_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_rq3p16<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q2_K_q8_1_dp4a<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
             case GGML_TYPE_Q3_K:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_Q3_K_Q8_1_MMQ,
@@ -862,6 +869,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
+        case GGML_TYPE_RQ3P16:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_rq3p16<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
         case GGML_TYPE_Q3_K:
@@ -1775,6 +1788,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
 extern DECL_MMQ_CASE(GGML_TYPE_RQ4);
 extern DECL_MMQ_CASE(GGML_TYPE_RQ3);
 extern DECL_MMQ_CASE(GGML_TYPE_RQ2);
+extern DECL_MMQ_CASE(GGML_TYPE_RQ3P16);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);

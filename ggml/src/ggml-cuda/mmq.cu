@@ -48,6 +48,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_RQ2:
             mul_mat_q_case<GGML_TYPE_RQ2, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_RQ3P16:
+            mul_mat_q_case<GGML_TYPE_RQ3P16, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_Q5_K:
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -302,7 +305,7 @@ void ggml_cuda_mul_mat_q(
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
             const bool rq4 = (src0->type == GGML_TYPE_RQ4);
-            const bool rq3 = (src0->type == GGML_TYPE_RQ3);
+            const bool rq3 = (src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16);
             const bool rq2 = (src0->type == GGML_TYPE_RQ2);
             const bool rqnv = (src0->type == GGML_TYPE_RQFP4); // rotated FP4: same rq4 WHT
             if (use_native_fp4) {
@@ -381,7 +384,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = src1->nb[3] / ts_src1;
 
         const bool rq4 = (src0->type == GGML_TYPE_RQ4);  // RQ4 WHT fused into the q8_1 quantizer (rq4_rotate)
-        const bool rq3 = (src0->type == GGML_TYPE_RQ3);  // RQ3 WHT fused into the q8_1 quantizer (rq3_signs)
+        const bool rq3 = (src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16);  // RQ3 WHT fused into the q8_1 quantizer (rq3_signs)
         const bool rq2 = (src0->type == GGML_TYPE_RQ2);  // RQ2 WHT fused into the q8_1 quantizer (rq2_signs)
         const bool rqnv = (src0->type == GGML_TYPE_RQFP4); // RQFP4 uses the rq4 sign pattern
 
@@ -446,6 +449,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_RQ4:
         case GGML_TYPE_RQ3:
         case GGML_TYPE_RQ2:
+        case GGML_TYPE_RQ3P16:
 // -------------------------------------------------
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ2_XXS:

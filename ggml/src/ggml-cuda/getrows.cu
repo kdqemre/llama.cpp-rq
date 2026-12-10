@@ -504,6 +504,31 @@ static void get_rows_cuda_kq(
         s10, s11, s12/*, s13*/);
 }
 
+static __device__ __forceinline__ uint8_t rq3p16_dget6(const uint8_t * s, int idx) {
+    const int bit = idx * 6, byte = bit >> 3, off = bit & 7;
+    uint32_t v = s[byte];
+    if (byte + 1 < 24) v |= (uint32_t) s[byte + 1] << 8;
+    if (byte + 2 < 24) v |= (uint32_t) s[byte + 2] << 16;
+    if (byte + 3 < 24) v |= (uint32_t) s[byte + 3] << 24;
+    return (uint8_t) ((v >> off) & 63);
+}
+static __device__ __forceinline__ void rq3p16_dscale_min(const block_rq3p16 * x, int g, uint8_t & sc, uint8_t & m) {
+    sc = rq3p16_dget6(x->scales, g);
+    m  = rq3p16_dget6(x->scales, 16 + g);
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_rq3p16(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_rq3p16 * x=(const block_rq3p16*)vx+ib;
+    const float d=__low2float(x->dm), dm=__high2float(x->dm);
+    for(int j=0;j<8;j++){
+        const int gi=32*j+tid,g=gi>>4;uint8_t sc,m;rq3p16_dscale_min(x,g,sc,m);
+        const int lv=((x->qs[gi/4]>>(2*(gi&3)))&3)|(((x->hmask[gi/8]>>(gi&7))&1)<<2);
+        float val=d*sc*lv-dm*m;
+        for(int st=1;st<32;st<<=1){float o=__shfl_xor_sync(0xFFFFFFFF,val,st,32);val=(tid&st)?(o-val):(o+val);}
+        yy[gi]=ggml_cuda_cast<dst_t>(val*ggml_cuda_rq3_signs_dev[tid]*0.1767766952966369f);
+    }
+}
 template<typename src0_t, typename dst_t>
 static void get_rows_cuda_float(
         const src0_t * src0_d, const int32_t * src1_d, dst_t * dst_d,
@@ -649,6 +674,11 @@ static void ggml_cuda_get_rows_switch_src0_type(
             break;
         case GGML_TYPE_RQ2:
             get_rows_cuda_rq2(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_RQ3P16:
+            ggml_cuda_rq3_init_signs();
+            get_rows_cuda_kq<32, dst_t, dequantize_rq3p16<dst_t>>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q5_K:

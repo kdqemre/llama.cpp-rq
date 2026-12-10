@@ -4295,6 +4295,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_RQ4:
                     case GGML_TYPE_RQ3:
                     case GGML_TYPE_RQ2:
+                    case GGML_TYPE_RQ3P16:
                         return true;
                     default:
                         return false;
@@ -4333,6 +4334,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_RQ4:
                     case GGML_TYPE_RQ3:
                     case GGML_TYPE_RQ2:
+                    case GGML_TYPE_RQ3P16:
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:

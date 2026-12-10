@@ -438,7 +438,8 @@ static std::string var_to_str(const std::array<T, N> & x) {
 }
 
 static std::string var_to_str(ggml_type type) {
-    return ggml_type_name(type);
+    const char * name = ggml_type_name(type);
+    return name ? name : "unknown";
 }
 
 static std::string var_to_str(ggml_prec prec) {

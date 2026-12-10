@@ -35,6 +35,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
         case GGML_TYPE_RQ4:     return mmq_few_unit_size_of<GGML_TYPE_Q4_K>(); // byte-identical block layout
         case GGML_TYPE_RQ3:     return mmq_few_unit_size_of<GGML_TYPE_RQ3>();
+        case GGML_TYPE_RQ3P16:  return mmq_few_unit_size_of<GGML_TYPE_RQ3P16>();
         case GGML_TYPE_RQ2:     return sizeof(block_rq2);
         case GGML_TYPE_RQFP4:   return mmq_few_unit_size_of<GGML_TYPE_RQFP4>();
         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
@@ -51,14 +52,15 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
 // Q4_K and Q5_K also need the src1 sums for their mins.
 static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_RQ4 ||
-           type == GGML_TYPE_RQ3 || type == GGML_TYPE_RQ2 || type == GGML_TYPE_RQFP4 ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+           type == GGML_TYPE_RQ3 || type == GGML_TYPE_RQ3P16 || type == GGML_TYPE_RQ2 ||
+           type == GGML_TYPE_RQFP4 ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
 }
 
-// Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
+// Units of 256 values per ring stage: 1 for Q6_K, RQ3P16 (its min needs a second MMA), 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
 // F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_RQ3P16 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
@@ -664,15 +666,20 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
     }
 }
 
-// RQ3: flat 3-bit levels, 32-value sub-blocks, 6-bit scale/min like Q4_K.
-static __device__ __forceinline__ int rq3_lane4(const block_rq3 * bx, const int gi) {
-    const uint32_t q  = bx->qs[gi >> 2];
-    const uint32_t h  = bx->hmask[gi >> 3];
+// RQ3 and RQ3P16: flat 3-bit levels, bits 0-1 in qs[gi/4] (shift 2*(gi%4)), bit 2 in hmask[gi/8] (shift gi%8).
+static __device__ __forceinline__ int rq3_lane4_raw(const uint8_t * qs, const uint8_t * hmask, const int gi) {
+    const uint32_t q  = qs[gi >> 2];
+    const uint32_t h  = hmask[gi >> 3];
     const int      sh = gi & 7;
 #define RQ3_L(qs,j,hb,b) ((uint32_t)((((qs) >> (2*(j))) & 3u) | ((((hb) >> ((b))) & 1u) << 2)))
     const uint32_t b0 = RQ3_L(q,0,h,sh+0) | (RQ3_L(q,1,h,sh+1) << 8) | (RQ3_L(q,2,h,sh+2) << 16) | (RQ3_L(q,3,h,sh+3) << 24);
 #undef RQ3_L
     return (int) b0;
+}
+
+// RQ3: 32-value sub-blocks, 6-bit scale/min like Q4_K.
+static __device__ __forceinline__ int rq3_lane4(const block_rq3 * bx, const int gi) {
+    return rq3_lane4_raw(bx->qs, bx->hmask, gi);
 }
 
 template <int ncg>
@@ -717,6 +724,83 @@ static __device__ __forceinline__ void mmq_few_vec_dot_rq3(const char * const (&
             sum_m[c][1] += m0 * sm.y;
             sum_m[c][2] += m1 * sm.x;
             sum_m[c][3] += m1 * sm.y;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            sum[c][l] += d[l/2]*sum_d[c][l] - dmin[l/2]*sum_m[c][l];
+        }
+    }
+}
+
+// RQ3P16: flat 3-bit levels as RQ3, but one 6-bit (scale, min) per 16 values. The
+// 24 byte bitstream holds the scales at bits 6g and the mins at bits 6g + 96, so
+// (2s, 2s+1) form a 12-bit pair at bit 12s (mins: 12s + 96). 7 aligned words hold
+// all 32 fields; the 7th reads hmask[0..3] and stays inside the 124 byte block.
+static __device__ __forceinline__ int rq3p16_lane4(const block_rq3p16 * bx, const int gi) {
+    return rq3_lane4_raw(bx->qs, bx->hmask, gi);
+}
+
+static __device__ __forceinline__ uint32_t rq3p16_f12(const int (&s)[7], const int bit) {
+    const int w = bit >> 5;
+    return __funnelshift_r(s[w], s[w + 1], bit & 31) & 0xFFFu;
+}
+
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_rq3p16(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+    int   s[2][7];
+    float d[2];
+    float dmin[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const block_rq3p16 * bx = (const block_rq3p16 *) x[r];
+        const float2 dm = __half22float2(bx->dm);
+        d[r] = dm.x; dmin[r] = dm.y;
+#pragma unroll
+        for (int j = 0; j < 7; ++j) {
+            s[r][j] = ((const int *) bx->scales)[j];
+        }
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+    float sum_m[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int ic = 0; ic < 8; ++ic) {
+        int   lo[2];
+        int   hi[2];
+        int   sc[2];     // byte 0: scale of the first half, byte 1: the second half
+        float m_lo[2];
+        float m_hi[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_rq3p16 * bx = (const block_rq3p16 *) x[r];
+            lo[r] = rq3p16_lane4(bx, 32*ic + 4*t);
+            hi[r] = rq3p16_lane4(bx, 32*ic + 16 + 4*t);
+            const uint32_t sp = rq3p16_f12(s[r], 12*ic);
+            const uint32_t mp = rq3p16_f12(s[r], 12*ic + 96);
+            sc[r]   = (int) (sp & 0x3F) | (int) (((sp >> 6) & 0x3F) << 8);
+            m_lo[r] = float(mp & 0x3F);
+            m_hi[r] = float(mp >> 6);
+        }
+        mmq_few_mma_k16_add<GGML_TYPE_RQ3P16>(lo, hi, sc, yf, ic, sum_d);
+        // The mins differ per half: m_lo*S32 + (m_hi - m_lo)*S16hi, with S32 from the
+        // quantizer's 32-value sum (yf.ds) and S16hi from a ones MMA over the 2nd half.
+        const int ones[2] = {0x01010101, 0x01010101};
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            const tile<16, 8, int> C = mmq_few_mma_k16(ones, mmq_few_get_b(yf[c], ic).y);
+            const float2 da = mmq_few_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf[c], ic);
+            const float2 sm = mmq_few_get_sum(yf[c], ic);
+            const float dm0 = m_hi[0] - m_lo[0];
+            const float dm1 = m_hi[1] - m_lo[1];
+            sum_m[c][0] += m_lo[0]*sm.x + da.x*dm0*float(C.x[0]);
+            sum_m[c][1] += m_lo[0]*sm.y + da.y*dm0*float(C.x[1]);
+            sum_m[c][2] += m_lo[1]*sm.x + da.x*dm1*float(C.x[2]);
+            sum_m[c][3] += m_lo[1]*sm.y + da.y*dm1*float(C.x[3]);
         }
     }
 #pragma unroll
@@ -846,6 +930,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
         mmq_few_vec_dot_q45_K<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_RQ3) {
         mmq_few_vec_dot_rq3<ncg>(x, yf, sum);
+    } else if constexpr (type == GGML_TYPE_RQ3P16) {
+        mmq_few_vec_dot_rq3p16<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_RQ2) {
         mmq_few_vec_dot_rq2<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_RQFP4) {
@@ -1654,7 +1740,8 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_ASSERT(!ggml_cuda_is_rq_type(src0->type) || src0->type == GGML_TYPE_RQ4 ||
-                src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4);
+                src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
+                src0->type == GGML_TYPE_RQFP4);
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
@@ -1732,8 +1819,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
         src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
         const bool rq_rotate = src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 ||
-                               src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4;
-        const bool rq3_signs = src0->type == GGML_TYPE_RQ3;
+                               src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
+                               src0->type == GGML_TYPE_RQFP4;
+        const bool rq3_signs = src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16;
         const bool rq2_signs = src0->type == GGML_TYPE_RQ2;
         if (rq_rotate) {
             GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
@@ -1757,6 +1845,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
             break;
         case GGML_TYPE_RQ3:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_RQ3>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_RQ3P16:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_RQ3P16>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
         case GGML_TYPE_RQ2:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_RQ2>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
@@ -1849,6 +1940,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q4_K:   return 4;
         case GGML_TYPE_RQ4:    return 4;
         case GGML_TYPE_RQ3:    return 4;
+        case GGML_TYPE_RQ3P16: return 4;
         case GGML_TYPE_RQ2:    return 4;
         case GGML_TYPE_RQFP4:  return 6;
         case GGML_TYPE_IQ4_NL: return 4;
@@ -1862,7 +1954,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     if (ggml_cuda_is_rq_type(src0->type) && src0->type != GGML_TYPE_RQ4 &&
-        src0->type != GGML_TYPE_RQ3 && src0->type != GGML_TYPE_RQ2 && src0->type != GGML_TYPE_RQFP4) {
+        src0->type != GGML_TYPE_RQ3 && src0->type != GGML_TYPE_RQ3P16 &&
+        src0->type != GGML_TYPE_RQ2 && src0->type != GGML_TYPE_RQFP4) {
         return false;
     }
     if (ids && src0->type != GGML_TYPE_RQ4) {
@@ -1873,7 +1966,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
-    if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4) {
+    if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 ||
+        src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4) {
         // Dense only: the rotated F32 staging buffer is contiguous.
         if (ids || ncols > MMVQ_MAX_BATCH_SIZE || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
             return false;
