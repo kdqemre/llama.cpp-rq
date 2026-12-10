@@ -62,6 +62,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQ2_0:     name = LLAMA_FTYPE_PREFIX "TQ2_0 - 2.06 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_RQ4_K_L:   name = LLAMA_FTYPE_PREFIX "RQ4_K_L - 4.50 bpw Rotated Quant 4-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQ3_K_L:   name = LLAMA_FTYPE_PREFIX "RQ3_K_L - 3.50 bpw Rotated Quant 3-bit Large"; break;
+        case LLAMA_FTYPE_MOSTLY_RQ3P16_K_L: name = LLAMA_FTYPE_PREFIX "RQ3P16_K_L - 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)"; break;
         case LLAMA_FTYPE_MOSTLY_RQ2_K_L:   name = LLAMA_FTYPE_PREFIX "RQ2_K_L - 2.50 bpw Rotated Quant 2-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQFP4:     name = LLAMA_FTYPE_PREFIX "RQFP4 - 5.00 bpw Rotated FP4 (uniform 16-level, per-32 FP16 scale/min, WHT)"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
@@ -906,6 +907,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
             case GGML_TYPE_RQ4:     ftype = LLAMA_FTYPE_MOSTLY_RQ4_K_L;   break;
             case GGML_TYPE_RQ3:     ftype = LLAMA_FTYPE_MOSTLY_RQ3_K_L;   break;
+            case GGML_TYPE_RQ3P16:  ftype = LLAMA_FTYPE_MOSTLY_RQ3P16_K_L; break;
             case GGML_TYPE_RQ2:     ftype = LLAMA_FTYPE_MOSTLY_RQ2_K_L;   break;
             case GGML_TYPE_RQFP4:   ftype = LLAMA_FTYPE_MOSTLY_RQFP4;     break;
             default:

@@ -869,6 +869,9 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
 
     ggml_type new_type = default_type;
 
+    // RQ3P16_K_L reuses the exact RQ3_K_L routing, then promotes the RQ3 result
+    const bool rq3p16 = params->ftype == LLAMA_FTYPE_MOSTLY_RQ3P16_K_L;
+
     // get more optimal quantization type based on the tensor shape, layer, etc.
     if (ggml_is_quantized(default_type)) {
         // if the user provided tensor types, use those
@@ -881,10 +884,15 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         }
 
         // otherwise, use the standard logic
-        if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
+        if (!manual && !params->pure) {
+            new_type = llama_tensor_get_type_impl(qs, new_type, tensor, rq3p16 ? LLAMA_FTYPE_MOSTLY_RQ3_K_L : params->ftype, tm.category);
+        }
 
         // if incompatible tensor shape, fallback to a compatible type
         new_type = tensor_type_fallback(qs, tensor, new_type);
+
+        // RQ3P16 uses the same block size as RQ3, so the fallback result is compatible
+        if (rq3p16 && !manual && new_type == GGML_TYPE_RQ3) { new_type = GGML_TYPE_RQ3P16; }
     }
 
     return new_type;
@@ -3252,6 +3260,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q6_K:    return GGML_TYPE_Q6_K;
         case LLAMA_FTYPE_MOSTLY_RQ4_K_L: return GGML_TYPE_RQ4;
         case LLAMA_FTYPE_MOSTLY_RQ3_K_L: return GGML_TYPE_RQ3;
+        case LLAMA_FTYPE_MOSTLY_RQ3P16_K_L: return GGML_TYPE_RQ3;
         case LLAMA_FTYPE_MOSTLY_RQ2_K_L: return GGML_TYPE_RQ2;
         // Ternary quants
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;

@@ -69,6 +69,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "Q6_K",     LLAMA_FTYPE_MOSTLY_Q6_K,     " 6.14G, +0.0217 ppl @ Llama-3-8B",  },
     { "RQ4_K_L",  LLAMA_FTYPE_MOSTLY_RQ4_K_L, " 4.50 bpw Rotated Quant 4-bit Large", },
     { "RQ3_K_L",  LLAMA_FTYPE_MOSTLY_RQ3_K_L, " 3.50 bpw Rotated Quant 3-bit Large", },
+    { "RQ3P16_K_L", LLAMA_FTYPE_MOSTLY_RQ3P16_K_L, " 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)" },
     { "RQ2_K_L",  LLAMA_FTYPE_MOSTLY_RQ2_K_L, " 2.50 bpw Rotated Quant 2-bit Large", },
     { "NVFP4",    LLAMA_FTYPE_MOSTLY_NVFP4,   " 4.50 bpw NVIDIA FP4 (E2M1 + E4M3 block scales)", },
     { "RQFP4",    LLAMA_FTYPE_MOSTLY_RQFP4,   " 5.00 bpw Rotated FP4 (uniform 16-level, per-32 FP16 scale/min, WHT)", },

@@ -135,7 +135,7 @@ KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd
 
 **Honest scoping:** rotation helps where bits are scarce (2/3/4). At 5 bits, blanket RQ5 won PPL but lost GSM8K and was rejected. The shipped 5-bit-class format is **RQFP4** (`block_rqfp4`, QK=64; 5.00 nominal / 5.24 measured bpw): 40 B per 64 weights, two 32-element WHT sub-blocks, per-32 FP16 `d`/`dmin`, uniform 4-bit codes `0..15`, and the shared `rq.signs.rq4` sign slot. It is **not** E2M1 and **not** 4.5 bpw. This repo ships `RQ2`, `RQ3`, `RQ4`, and `RQFP4`, plus the optional tensor-level `RQ3P16` described below.
 
-`RQ3P16` (`GGML_TYPE_RQ3P16 = 148 = RQ3 + 100`) keeps the 3-bit H32 payload but uses 16 six-bit `(sc, m)` pairs per 256 weights: **124 B / 256 = 3.875 bpw**. Existing enum IDs `RQ4=47`, `RQ3=48`, `RQ2=49`, `RQFP4=50` are unchanged. It is not an ftype; enable it with `--tensor-type '...=rq3p16'` on top of a recipe. It has native CUDA `MMVQ` (`n=1..3`), fused `mmq-few` (`n=4..8`) and native `MMQ` (`n>=9`), with no dequant+cuBLAS fallback.
+`RQ3P16` (`GGML_TYPE_RQ3P16 = 148 = RQ3 + 100`) keeps the 3-bit H32 payload but uses 16 six-bit `(sc, m)` pairs per 256 weights: **124 B / 256 = 3.875 bpw**. Existing enum IDs `RQ4=47`, `RQ3=48`, `RQ2=49`, `RQFP4=50` are unchanged. It is available as the one-command ftype `RQ3P16_K_L` (`148`, same routing as `RQ3_K_L` except RQ3→RQ3P16), or as a manual `--tensor-type '...=rq3p16'` override. It has native CUDA `MMVQ` (`n=1..3`), fused `mmq-few` (`n=4..8`) and native `MMQ` (`n>=9`), with no dequant+cuBLAS fallback.
 
 ### Provenance and validation
 
@@ -153,7 +153,7 @@ KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd
 
 - **RQ2_K_L** — fastest RQ decode and smallest RQ file (12.6 GB); choose when speed/VRAM dominate.
 - **RQ3_K_L** — 14.65 GB middle tier; best size/quality balance.
-- **RQ3_K_L + RQ3→RQ3P16** — optional 15.05 GB quality tier: better Mean KLD and every tail than `RQ3_K_L`, `ffn_down→Q5_K` and `R2`, at a measured decode/small-batch cost; enable with `--tensor-type` and no ftype change.
+- **RQ3P16_K_L** — optional 15.05 GB quality tier (ftype `148`, `RQ3_K_L` routing with every RQ3 tensor promoted to `RQ3P16`): better Mean KLD and every tail than `RQ3_K_L`, `ffn_down→Q5_K` and `R2`, at a measured decode/small-batch cost. One-command: `llama-quantize in.gguf out.gguf RQ3P16_K_L`; manual `--tensor-type` also works.
 - **RQ4_K_L** — lowest Mean KLD and p99 of the RQ family (17.9 GB); choose for fidelity.
 - **RQFP4** — 17.9 GB, fastest 4-bit-class RQ decode; choose when speed matters more than Q5-class KLD.
 
