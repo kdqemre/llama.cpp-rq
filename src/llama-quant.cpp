@@ -539,6 +539,30 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         }
         return GGML_TYPE_RQFP4;
     }
+    // RQFP4_K_XL: RQFP4 core with Q6 tail roles/MTP, Q8 embeddings/output.
+    // Manual --tensor-type overrides are applied before this function and bypass it.
+    if (ftype == LLAMA_FTYPE_MOSTLY_RQFP4_K_XL) {
+        int i_layer = -1;
+        const bool mtp = name.find("nextn.") != std::string::npos ||
+            (sscanf(name.c_str(), "blk.%d.", &i_layer) == 1 &&
+             i_layer >= (int) qs.model.hparams.n_layer());
+        if (mtp) return GGML_TYPE_Q6_K;
+        if (category == TENSOR_CATEGORY_TOKEN_EMBD || category == TENSOR_CATEGORY_OUTPUT) {
+            return GGML_TYPE_Q8_0;
+        }
+        if (name.find(".ssm_") != std::string::npos) return GGML_TYPE_Q6_K;
+        if (category == TENSOR_CATEGORY_FFN_GATE || category == TENSOR_CATEGORY_FFN_UP) {
+            return GGML_TYPE_RQFP4;
+        }
+        if (category == TENSOR_CATEGORY_FFN_DOWN || category == TENSOR_CATEGORY_ATTENTION_QKV ||
+            category == TENSOR_CATEGORY_ATTENTION_V || category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
+            return GGML_TYPE_Q6_K;
+        }
+        if (category == TENSOR_CATEGORY_ATTENTION_Q || category == TENSOR_CATEGORY_ATTENTION_K) {
+            return GGML_TYPE_RQ4;
+        }
+        return GGML_TYPE_RQFP4;
+    }
     // RQ3_K_L (R2-RQ4): the quantizable SSM projections are part of the RQ4 layer set.
     if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L && (
             name.find(".ssm_alpha.weight") != std::string::npos ||
@@ -3245,6 +3269,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
         case LLAMA_FTYPE_MOSTLY_NVFP4:     return GGML_TYPE_NVFP4;
         case LLAMA_FTYPE_MOSTLY_RQFP4:     return GGML_TYPE_RQFP4;
+        case LLAMA_FTYPE_MOSTLY_RQFP4_K_XL: return GGML_TYPE_RQFP4;
 
         // K-quants
         case LLAMA_FTYPE_MOSTLY_Q2_K_S:

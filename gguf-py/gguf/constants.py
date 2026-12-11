@@ -7688,6 +7688,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_RQ2_K_L       = 49  # except 1d tensors
     MOSTLY_RQFP4         = 50  # Rotated FP4, 5.0 bpw except 1d tensors
     MOSTLY_RQ3P16_K_L    = 148 # 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)
+    MOSTLY_RQFP4_K_XL    = 150 # 5.93 bpw RQFP4 XL (Q6 MTP/tails, Q8 embd/output)
 
     GUESSED              = 1024  # not specified in the model file
 

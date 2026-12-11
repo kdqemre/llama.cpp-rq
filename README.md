@@ -156,6 +156,7 @@ KLD from `kld_mix_27b.txt` (`-c 512 -b 512 --chunks 4 -fa off`, ref `sha256 8ebd
 - **RQ3P16_K_L** — optional 15.05 GB quality tier (ftype `148`, `RQ3_K_L` routing with every RQ3 tensor promoted to `RQ3P16`): better Mean KLD and every tail than `RQ3_K_L`, `ffn_down→Q5_K` and `R2`, at a measured decode/small-batch cost. One-command: `llama-quantize in.gguf out.gguf RQ3P16_K_L`; manual `--tensor-type` also works.
 - **RQ4_K_L** — lowest Mean KLD and p99 of the RQ family (17.9 GB); choose for fidelity.
 - **RQFP4** — 17.9 GB, fastest 4-bit-class RQ decode; choose when speed matters more than Q5-class KLD.
+- **RQFP4_K_XL** — 20.24 GB one-command 24 GB flagship (ftype `150`): Q6_K MTP/tail roles, Q8_0 embedding/output, fast RQFP4 ffn. Quantize with `llama-quantize in.gguf out.gguf RQFP4_K_XL`; manual `--tensor-type` still wins.
 
 ---
 ## What can you do with this repo?
