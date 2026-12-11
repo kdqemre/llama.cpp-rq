@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
+
+## [rq-v1.0.0] - Unreleased
+
+### Added
+
+- Rotated quantization formats: `RQ2`, `RQ3`, `RQ4`, `RQFP4`, and tensor-level `RQ3P16`.
+- One-command presets: `RQ3P16_K_L` (`file_type = 148`) and `RQFP4_K_XL` (`file_type = 150`).
+- Native CUDA paths for the shipped formats: MMVQ decode, `mmq-few` for small batches, and MMQ prefill; no dequant+cuBLAS fallback for the supported dense cases.
+- `rq-version` line in the runtime build info:
+  - `rq-version: rq-v1.0.0 (upstream base 4066b9d40)`
+  - Upstream `version`, build number, commit, compiler, and target lines remain unchanged.
+- Lean landing-page README plus focused `docs/rq-formats-and-recipes.md` and `docs/rq-benchmarks.md`.
+- `CHANGELOG.md` and the `rq-v*` release/version policy.
+
+### Compatibility
+
+- Upstream base: **`4066b9d40`** (latest upstream `llama.cpp` commit merged into this tree).
+- Existing enum IDs are immutable for minor/patch releases:
+  - `GGML_TYPE_RQ4 = 47`
+  - `GGML_TYPE_RQ3 = 48`
+  - `GGML_TYPE_RQ2 = 49`
+  - `GGML_TYPE_RQFP4 = 50`
+  - `GGML_TYPE_RQ3P16 = 148`
+  - `LLAMA_FTYPE_MOSTLY_RQFP4_K_XL = 150`
+- `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; the small numeric overlaps are historical.
+- GGUFs produced by `rq-v1.0.0` require an RQ-enabled build. Standard upstream `llama.cpp` cannot load these tensor/file types.
+
+### Known issues and notes
+
+- `RQ2`/`RQ3`/`RQ4`/`RQFP4` ignore `--imatrix`; the flag warns, and only non-RQ tensors in a mixed recipe honor it.
+- `RQFP4_K_XL` is a dense-27B 24 GB recipe. It does not fit Qwen4-35B-A3B at 32K with MTP and CPU PLE; the verified 35B recipe is the `RQ4_K_L`-style M1 core with PLE in RAM.
+- Published CUDA binaries are architecture-specific; the validated RTX 4090 build uses `sm_89`.
+- The Phase 14B strict gate did not clear `RQFP4_K_XL` on `-b 8` p99 (+2.3% vs `RQ4_K_L`) or b8 PPL (+0.48%); b512 tails passed. The recipe was approved for the 24 GB quality/size tradeoff.
+- Release binaries are attached to `rq-v*` GitHub Releases; no binaries are committed to the Git tree.

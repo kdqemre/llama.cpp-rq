@@ -615,6 +615,10 @@ int llama_quantize(int argc, char ** argv);
 
 int llama_quantize(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+        llama_print_build_info(llama_version());
+        return 0;
+    }
     if (argc < 3) {
         usage(argv[0]);
     }

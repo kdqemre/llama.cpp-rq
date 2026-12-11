@@ -1,4 +1,5 @@
 #include "build-info.h"
+#include "rq-version.h"
 
 #include <cstdio>
 #include <string>
@@ -32,4 +33,5 @@ const char * llama_build_info(void) {
 void llama_print_build_info(const char * llama_version, FILE * stream) {
     fprintf(stream, "version: %s (build %d, commit %s)\n", llama_version, llama_build_number(), llama_commit());
     fprintf(stream, "built with %s for %s\n", llama_compiler(), llama_build_target());
+    fprintf(stream, "rq-version: %s (upstream base %s)\n", RQ_VERSION, RQ_UPSTREAM_BASE);
 }
