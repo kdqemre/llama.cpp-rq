@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/kdqemre/llama.cpp-rq?label=release&color=brightgreen)](https://github.com/kdqemre/llama.cpp-rq/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-**Latest release:** [`rq-v1.0.0`](https://github.com/kdqemre/llama.cpp-rq/releases) · **Upstream llama.cpp base:** `4066b9d40`
+**Latest release:** [`rq-v1.1.0`](https://github.com/kdqemre/llama.cpp-rq/releases) · **Upstream llama.cpp base:** `4066b9d40`
 
 Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, `RQFP4`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
@@ -50,7 +50,7 @@ Pre-built Linux CUDA and AVX2 CPU archives are planned for each `rq-v*` release.
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.0.0 (upstream base 4066b9d40)
+# rq-version: rq-v1.1.0 (upstream base 4066b9d40)
 ```
 
 ## Quantize and run
@@ -92,7 +92,7 @@ Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`
 
 ```text
 version: 1.1.1-dev (build ..., commit ...)
-rq-version: rq-v1.0.0 (upstream base 4066b9d40)
+rq-version: rq-v1.1.0 (upstream base 4066b9d40)
 ```
 
 Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; do not renumber either. See [`CHANGELOG.md`](CHANGELOG.md) for the compatibility policy.
@@ -100,7 +100,7 @@ Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `
 ## Validation status
 
 - CUDA kernels validated on RTX 4090 (`sm_89`); CPU build and RQ tests are exercised in CI-style local builds.
-- `rq-v1.0.0` is the first fork release line; Git tags will use `rq-vMAJOR.MINOR.PATCH`.
+- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.1.0`).
 - Pre-built binaries are not committed to Git. Release archives are attached to `rq-v*` tags.
 
 ## Reporting issues

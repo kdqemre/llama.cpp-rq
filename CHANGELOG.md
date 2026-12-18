@@ -2,6 +2,17 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.1.0] - 2026-12-18
+
+### Added
+
+- NemoChonk (Mistral 5 Nano, 95B-A7B) model support, imported from upstream PR #35025, including conversion, architecture/runtime registration, chat template, and mtmd support.
+- Updated runtime version line to `rq-v1.1.0`.
+
+### Compatibility
+
+- Upstream base remains `4066b9d40`; existing RQ tensor and file-type IDs are unchanged.
+
 ## [rq-v1.0.0] - Unreleased
 
 ### Added
