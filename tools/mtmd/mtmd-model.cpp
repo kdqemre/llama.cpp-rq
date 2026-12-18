@@ -476,6 +476,14 @@ struct mtmd_model_loader {
                         // TODO: verify the image_min_tokens
                         hparams.n_merge = 1; // the original pixtral does not use patch merging
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        {
+                            // mistral-common resizes the float image, without rounding it to uint8
+                            std::string algo_name;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo_name, false);
+                            if (algo_name == "bicubic_f32") {
+                                hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_F32);
+                            }
+                        }
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);

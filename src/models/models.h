@@ -80,7 +80,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int64_t              n_upd = 1); // updates of the state per token
 
     // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
@@ -105,7 +106,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int64_t              n_upd = 1); // updates of the state per token
 };
 
 struct llm_build_lfm_base : public llm_graph_context {
@@ -1736,6 +1738,24 @@ struct llama_model_dflash : public llama_model_base {
     static ggml_tensor * build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens);
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_nemochonk : public llama_model_base {
+    using llama_model_base::llama_model_base;
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llm_graph_params & params);
+        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_dsa(llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx_idx,
+                ggml_tensor * x, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il);
+    };
+
+    struct graph_mtp : public llm_graph_context {
+        graph_mtp(const llm_graph_params & params);
+    };
 };
 
 struct llama_model_mistral_large4 : public llama_model_base {

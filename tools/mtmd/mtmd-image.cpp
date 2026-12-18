@@ -161,6 +161,78 @@ struct img_tool {
     }
 
     // draw src image into dst image at offset (offset_x, offset_y)
+    // OpenCV INTER_CUBIC on float pixels (A = -0.75), as mistral-common resizes: aligned pixel centers, 4 taps,
+    // replicated borders, no antialiasing, and no rounding or clamping to [0, 255] before the normalization
+    static void resize_bicubic_f32(const mtmd_image_u8 & src, mtmd_image_f32 & dst, const mtmd_image_size & target) {
+        dst.set_size(target, src.is_placeholder(), false);
+        if (src.is_placeholder()) {
+            return;
+        }
+
+        struct taps {
+            int   idx[4];
+            float w[4];
+        };
+        const auto make_taps = [](int n_dst, int n_src) {
+            const float  A     = -0.75f;
+            const double scale = (double) n_src / n_dst;
+
+            std::vector<taps> res(n_dst);
+            for (int i = 0; i < n_dst; ++i) {
+                float f = (float) ((i + 0.5)*scale - 0.5);
+                const int i0 = (int) std::floor(f);
+                f -= i0;
+
+                auto & t = res[i];
+                t.w[0] = ((A*(f + 1) - 5*A)*(f + 1) + 8*A)*(f + 1) - 4*A;
+                t.w[1] = ((A + 2)*f - (A + 3))*f*f + 1;
+                t.w[2] = ((A + 2)*(1 - f) - (A + 3))*(1 - f)*(1 - f) + 1;
+                t.w[3] = 1.0f - t.w[0] - t.w[1] - t.w[2];
+                for (int k = 0; k < 4; ++k) {
+                    t.idx[k] = std::min(std::max(i0 - 1 + k, 0), n_src - 1);
+                }
+            }
+            return res;
+        };
+
+        const int sw = src.get_size().width;
+        const int sh = src.get_size().height;
+        const int dw = target.width;
+        const int dh = target.height;
+
+        const auto tx = make_taps(dw, sw);
+        const auto ty = make_taps(dh, sh);
+        const auto & in = src.get_ro_buf();
+
+        // the rows first, then the columns
+        std::vector<float> tmp((size_t) sh*dw*3);
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < dw; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    float v = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        v += tx[x].w[k]*in[((size_t) y*sw + tx[x].idx[k])*3 + c];
+                    }
+                    tmp[((size_t) y*dw + x)*3 + c] = v;
+                }
+            }
+        }
+
+        std::vector<float> out((size_t) dh*dw*3);
+        for (int y = 0; y < dh; ++y) {
+            for (int x = 0; x < dw; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    float v = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        v += ty[y].w[k]*tmp[((size_t) ty[y].idx[k]*dw + x)*3 + c];
+                    }
+                    out[((size_t) y*dw + x)*3 + c] = v/255.0f;
+                }
+            }
+        }
+        dst.cpy_buf(out);
+    }
+
     static void composite(mtmd_image_u8 & dst, const mtmd_image_u8 & src, int offset_x, int offset_y) {
         if (src.is_placeholder()) {
             // no-op for placeholder image
@@ -1027,6 +1099,14 @@ mtmd_image_size mtmd_image_preprocessor_longest_edge::get_target_size(const mtmd
 mtmd_image_preproc_out mtmd_image_preprocessor_longest_edge::preprocess(const mtmd_image_u8 & img) const {
     mtmd_image_u8 resized_image;
     const mtmd_image_size target_size = get_target_size(hparams, img.get_size());
+    if (hparams.image_resize_algo & RESIZE_ALGO_FLAG_F32) {
+        GGML_ASSERT(hparams.image_resize_pad == PAD_NONE);
+        mtmd_image_f32 resized;
+        img_tool::resize_bicubic_f32(img, resized, target_size);
+        mtmd_image_preproc_out output;
+        output.append(hparams, resized, true);
+        return output;
+    }
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,
