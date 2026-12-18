@@ -15,6 +15,8 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <type_traits>
+#include <vector>
 
 #include "repack.h"
 
@@ -4897,22 +4899,76 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 return;
             }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+            const int64_t ncols = src0_cur_end - src0_cur_start;
 
-                const int id = row_mapping.i1;  // selected expert index
+            if constexpr (std::is_same_v<BLOC_TYPE, block_mxfp4>) {
+                // MXFP4 MoE rows for one expert share the same repacked weight matrix.
+                // Batch four routed rows through the existing AVX2 8x8 GEMM so each
+                // decoded weight block is reused across all four activations.
+                int ir1 = 0;
+                if (nr1 >= 4 && ncols % NB_COLS == 0) {
+                    const int64_t nb = ne10 / QK8_0;
+                    thread_local std::vector<block_q8_0x4> q8x4;
+                    thread_local std::vector<float>           out4;
+                    if ((int64_t) q8x4.size() < nb) {
+                        q8x4.resize(nb);
+                    }
+                    if ((int64_t) out4.size() < 4 * ncols) {
+                        out4.resize(4 * ncols);
+                    }
 
-                const int64_t i11 = id % ne11;
-                const int64_t i12 = row_mapping.i2;  // row index in src1
+                    const block_q8_0 * src1_rows[4] = { nullptr, nullptr, nullptr, nullptr };
+                    for (; ir1 + 3 < nr1; ir1 += 4) {
+                        for (int m = 0; m < 4; ++m) {
+                            const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                            const int64_t i11 = row_mapping.i1 % ne11;
+                            const int64_t i12 = row_mapping.i2;
+                            src1_rows[m] = (const block_q8_0 *) ((const char *) wdata + (i11 * nbw1 + i12 * nbw2));
+                        }
+                        for (int64_t ib = 0; ib < nb; ++ib) {
+                            block_q8_0 tmp[4] = { src1_rows[0][ib], src1_rows[1][ib], src1_rows[2][ib], src1_rows[3][ib] };
+                            q8x4[ib] = make_block_q8_0x4(tmp, (unsigned int) INTER_SIZE);
+                        }
 
-                const int64_t i1 = id;               // selected expert index
-                const int64_t i2 = i12;              // row
+                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, out4.data(), (size_t) ncols,
+                            src0_cur + src0_cur_start * nb01, q8x4.data(), 4, (int) ncols);
 
-                const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+                        for (int m = 0; m < 4; ++m) {
+                            const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                            float * dst_col = (float *) ((char *) dst->data + (row_mapping.i1 * nb1 + row_mapping.i2 * nb2));
+                            memcpy(dst_col + src0_cur_start, out4.data() + m * ncols, (size_t) ncols * sizeof(float));
+                        }
+                    }
+                }
+                for (; ir1 < nr1; ++ir1) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                    const int id = row_mapping.i1;
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = row_mapping.i2;
+                    const char * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)) + src0_cur_start, ne01,
+                        src0_cur + src0_cur_start * nb01, src1_col, 1, (int) ncols);
+                }
+            } else {
+                for (int ir1 = 0; ir1 < nr1; ir1++) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
-                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                    ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
-                    src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+                    const int id = row_mapping.i1;  // selected expert index
+
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = row_mapping.i2;  // row index in src1
+
+                    const int64_t i1 = id;               // selected expert index
+                    const int64_t i2 = i12;              // row
+
+                    const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
+                        src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+                }
             }
         }
 #undef MMID_MATRIX_ROW
