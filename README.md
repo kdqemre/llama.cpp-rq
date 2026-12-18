@@ -74,7 +74,7 @@ Custom per-tensor recipes use `--tensor-type` before the model paths. See [`docs
 
 - [`kdqemre/Bilge-gemma3-27b-translate-RQFP4_K_XL-GGUF`](https://huggingface.co/kdqemre/Bilge-gemma3-27b-translate-RQFP4_K_XL-GGUF) — 19.189 GB text-only EN↔TR translation model, `file_type = 150`.
 
-- [`kdqemre/Qwen3.8-27B-RQ2_K_L-GGUF`](https://huggingface.co/kdqemre/Qwen3.8-27B-RQ2_K_L-GGUF) 12.5 GB for > 16 GB VRAMs
+- [`kdqemre/Qwen3.8-27B-RQ2_K_L-GGUF`](https://huggingface.co/kdqemre/Qwen3.8-27B-RQ2_K_L-GGUF) 12.5 GB for < 16 GB VRAMs
 
 
 ## Headline benchmarks
