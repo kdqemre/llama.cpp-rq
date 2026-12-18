@@ -2,6 +2,19 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.2.0] - 2026-12-18
+
+### Added
+
+- CPU MXFP4 MoE prefill optimization: batch routed `MUL_MAT_ID` rows through the existing repacked MXFP4 8x8 GEMM path, reusing decoded expert weights across four activation rows. This is a drop-in CPU performance improvement; GGUF formats and RQ tensor/file-type IDs are unchanged.
+- Updated runtime version line to `rq-v1.2.0`.
+- CPU-only validation on NemoChonk-Nano-95B-A7B: `test-backend-ops` MXFP4 `MUL_MAT_ID` 99/99 passed, deterministic output parity was identical, and `p512` improved from 39.93 to 43.17 tok/s (+8.09%).
+
+### Compatibility
+
+- Upstream base remains `4066b9d40`; existing RQ tensor and file-type IDs are unchanged.
+- The optimization is confined to the CPU repacked MXFP4 `MUL_MAT_ID` path; GPU/hybrid behavior is unchanged.
+
 ## [rq-v1.1.0] - 2026-12-18
 
 ### Added
