@@ -430,6 +430,17 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    const auto is_rq = [](ggml_type type) {
+        return type == GGML_TYPE_RQ2 || type == GGML_TYPE_RQ3 || type == GGML_TYPE_RQ3P16 ||
+               type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQFP4 || type == GGML_TYPE_RQ8;
+    };
+    if ((op->op == GGML_OP_CPY || op->op == GGML_OP_SET_ROWS) && is_rq(op->type)) {
+        return false; // RQ CPU traits do not provide from_float for quantized destinations
+    }
+    if (op->op == GGML_OP_ADD && (is_rq(src0->type) || is_rq(op->type))) {
+        return false; // CPU ADD kernel does not implement RQ source/destination types
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
@@ -469,12 +480,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 return false;
             }
             // F16 in src1 is widened into the F32 work buffer, BF16 is widened or converted to vec_dot_type
+            if (ggml_rq_is_q8_rot_type(src0->type) && src1->type == GGML_TYPE_Q8_0) {
+                return false; // explicit Q8_0 activations are not rotated into the RQ8 basis
+            }
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                 return false;
+            }
+            if (ggml_rq_is_q8_rot_type(src0->type) && src1->type == GGML_TYPE_Q8_0) {
+                return false; // explicit Q8_0 activations are not rotated into the RQ8 basis
             }
             // src1 is converted to vec_dot_type from F32 or BF16 only
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||

@@ -102,6 +102,16 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop
     GGMLQuantizationType.I8:      (),                                                 # noop
+    GGMLQuantizationType.RQ4:     ((0,  np.uint16), (2, np.uint16)),                # d, dmin
+    GGMLQuantizationType.RQ3:     ((0,  np.uint16), (2, np.uint16)),                # dm
+    GGMLQuantizationType.RQ2:     ((0,  np.uint16), (2, np.uint16)),                # dm
+    GGMLQuantizationType.RQ3P16:  ((0,  np.uint16), (2, np.uint16)),                # dm
+    GGMLQuantizationType.RQFP4:   ((0,  np.uint16), (2, np.uint16), (4, np.uint16), (6, np.uint16)),  # d[2], dmin[2]
+    GGMLQuantizationType.RQ8:     ((0,  np.uint16),),                               # d
+    GGMLQuantizationType.BF16_C12_G256: (),
+    GGMLQuantizationType.BF16_C12_G320: (),
+    GGMLQuantizationType.MXFP8:   (),
+    GGMLQuantizationType.MXINT8:  (),
 }
 
 

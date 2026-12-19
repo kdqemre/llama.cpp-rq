@@ -1305,6 +1305,9 @@ bool ggml_cuda_mxfp8_f16_eligible(
     if (src0 == nullptr || src1 == nullptr || dst == nullptr) {
         return false;
     }
+    if (dst->type != GGML_TYPE_F32) {
+        return false;
+    }
     const bool q8r = ggml_rq_is_q8_rot_type(src0->type);
     const bool dense_compressed = src0->type == GGML_TYPE_MXFP8 || src0->type == GGML_TYPE_MXINT8;
     if (!q8r && !dense_compressed) {
@@ -3930,6 +3933,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 struct ggml_tensor * b = op->src[1];
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
+                }
+                if ((ggml_cuda_is_rq_type(a->type) || ggml_rq_is_q8_rot_type(a->type)) &&
+                    b->type != GGML_TYPE_F32) {
+                    return false;
                 }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                     return false;

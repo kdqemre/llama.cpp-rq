@@ -3966,10 +3966,11 @@ static void test_template_py(testing & t, const std::string & name, const std::s
             }
         }
 
+        const char * python_env = std::getenv("PYTHON");
 #ifdef _WIN32
-        const char * python_executable = "python.exe";
+        const char * python_executable = python_env ? python_env : "python.exe";
 #else
-        const char * python_executable = "python3";
+        const char * python_executable = python_env ? python_env : "python3";
 #endif
 
         std::vector<std::string> args = {python_executable, "-c", py_script, };

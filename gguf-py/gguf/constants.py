@@ -3597,7 +3597,6 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_EXP,
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
-        MODEL_TENSOR.FFN_GATE_UP_EXP,
     ],
 
     MODEL_ARCH.FLINT: [
@@ -6980,7 +6979,6 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.MOE_LATENT_DOWN,
         MODEL_TENSOR.MOE_LATENT_UP,
         MODEL_TENSOR.FFN_ROUTED_NORM,
-        MODEL_TENSOR.SSM_CONV1D,
         MODEL_TENSOR.FFN_PRE_EXP_NORM,
     ],
     MODEL_ARCH.MISTRAL_LARGE4: [
@@ -7811,6 +7809,10 @@ class GGMLQuantizationType(IntEnum):
     RQ2     = 49
     RQFP4   = 50
     RQ3P16  = 148
+    BF16_C12_G256 = 149
+    BF16_C12_G320 = 150
+    MXFP8   = 151
+    MXINT8  = 152
     RQ8     = 153
     IQ2_XXS = 16
     IQ2_XS  = 17
@@ -8085,6 +8087,10 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.RQ2:     (256, 2 + 2 + 12 + QK_K // 4),   # dm(4)+scales(12)+qs(64) = 80 B
     GGMLQuantizationType.RQFP4:   (64, 40),   # dm(4)+dmin(4)+qs(32) = 40 B
     GGMLQuantizationType.RQ3P16:  (256, 124), # block_rq3p16: 124 B / 256 = 3.875 bpw
+    GGMLQuantizationType.BF16_C12_G256: (256, 400),
+    GGMLQuantizationType.BF16_C12_G320: (320, 496),
+    GGMLQuantizationType.MXFP8:  (32, 33),
+    GGMLQuantizationType.MXINT8: (32, 33),
     GGMLQuantizationType.IQ2_XXS: (256, 2 + QK_K // 4),
     GGMLQuantizationType.IQ2_XS:  (256, 2 + QK_K // 4 + QK_K // 32),
     GGMLQuantizationType.IQ3_XXS: (256, 2 + QK_K // 4 + QK_K // 8),

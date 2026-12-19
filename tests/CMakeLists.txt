@@ -1,4 +1,10 @@
 find_package(Threads REQUIRED)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    set(LLAMA_TEST_PYTHON3 ${Python3_EXECUTABLE})
+else()
+    set(LLAMA_TEST_PYTHON3 python3)
+endif()
 
 llama_add_compile_flags()
 
@@ -328,13 +334,14 @@ llama_build(test-fusion.cpp)
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
-llama_test_cmd(python3
+set_tests_properties(test-jinja-py PROPERTIES ENVIRONMENT "PYTHON=${LLAMA_TEST_PYTHON3}")
+llama_test_cmd(${LLAMA_TEST_PYTHON3}
     NAME test-conversion-fp8
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
-llama_test_cmd(python3
+llama_test_cmd(${LLAMA_TEST_PYTHON3}
     NAME test-kv-cache-scales
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}

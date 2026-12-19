@@ -2019,6 +2019,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         src0->type != GGML_TYPE_RQ2 && src0->type != GGML_TYPE_RQFP4) {
         return false;
     }
+    if (ids && ggml_rq_is_q8_rot_type(src0->type)) {
+        return false;
+    }
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
         return false;
     }

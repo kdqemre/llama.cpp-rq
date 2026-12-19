@@ -13,6 +13,7 @@
 #include <float.h>
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
+#include <stdatomic.h>
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
@@ -5874,8 +5875,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_RQFP4:
             {
-                GGML_UNUSED(data);
-                GGML_UNUSED(nb);
+                const block_rqfp4 * q = (const block_rqfp4 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (size_t j = 0; j < 2; ++j) {
+                        if (!validate_fp16(q[i].d[j], i) || !validate_fp16(q[i].dmin[j], i)) {
+                            return false;
+                        }
+                    }
+                }
             } break;
         case GGML_TYPE_F8_E4M3:
             {
@@ -6019,18 +6026,13 @@ const float RQ4_SIGNS[32] = {
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f,
 };
 
-// RQ4 sign-pattern: the effective mask is resolved once by ggml_rq_get_signs()
-// (API/GGUF override > RQ4_SIGNS env > golden literal) and cached for the hot
-// paths. Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq4_f32 (CPU runtime dot)
-// references it.
+static const float * rq_signs_effective(enum ggml_type type);
+
+// RQ4 sign-pattern: the effective mask is resolved once through the
+// thread-safe sign slot and returned as a stable pointer for the hot paths.
+// Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq4_f32 references it.
 GGML_API const float * rq4_signs_ptr(void) {
-    static float cached[32];
-    static bool inited = false;
-    if (!inited) {
-        ggml_rq_get_signs(GGML_TYPE_RQ4, cached);
-        inited = true;
-    }
-    return cached;
+    return rq_signs_effective(GGML_TYPE_RQ4);
 }
 
 static void rq4_rht_forward(const float * GGML_RESTRICT in, float * GGML_RESTRICT out) {
@@ -6254,17 +6256,10 @@ const float RQ3_SIGNS[32] = {
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f,
 };
 
-// RQ3 sign-pattern: resolved once via ggml_rq_get_signs() (override > RQ3_SIGNS
-// env > golden literal) and cached. Non-static: ggml-cpu/quants.c's
-// ggml_vec_dot_rq3_f32 references it.
+// RQ3 sign-pattern: resolved once through the thread-safe sign slot.
+// Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq3_f32 references it.
 GGML_API const float * rq3_signs_ptr(void) {
-    static float cached[32];
-    static bool inited = false;
-    if (!inited) {
-        ggml_rq_get_signs(GGML_TYPE_RQ3, cached);
-        inited = true;
-    }
-    return cached;
+    return rq_signs_effective(GGML_TYPE_RQ3);
 }
 
 // Forward/inverse randomized Hadamard transform — byte-identical bodies to the
@@ -6435,17 +6430,10 @@ const float RQ2_SIGNS[32] = {
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f,
 };
 
-// RQ2 sign-pattern: resolved once via ggml_rq_get_signs() (override > RQ2_SIGNS
-// env > golden literal) and cached. Non-static: ggml-cpu/quants.c's
-// ggml_vec_dot_rq2_f32 references it.
+// RQ2 sign-pattern: resolved once through the thread-safe sign slot.
+// Non-static: ggml-cpu/quants.c's ggml_vec_dot_rq2_f32 references it.
 GGML_API const float * rq2_signs_ptr(void) {
-    static float cached[32];
-    static bool inited = false;
-    if (!inited) {
-        ggml_rq_get_signs(GGML_TYPE_RQ2, cached);
-        inited = true;
-    }
-    return cached;
+    return rq_signs_effective(GGML_TYPE_RQ2);
 }
 
 // ---------------------------------------------------------------------------
@@ -6475,7 +6463,8 @@ static struct rq_signs_slot rq_signs_slots[3] = {
 static struct rq_signs_slot * rq_signs_slot_for(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_RQ2:   return &rq_signs_slots[0];
-        case GGML_TYPE_RQ3:   return &rq_signs_slots[1];
+        case GGML_TYPE_RQ3:
+        case GGML_TYPE_RQ3P16: return &rq_signs_slots[1];
         case GGML_TYPE_RQ4:
         case GGML_TYPE_RQFP4:
         case GGML_TYPE_RQ8:   return &rq_signs_slots[2];
@@ -6500,10 +6489,17 @@ static bool rq_signs_parse(const char * s, float out[32]) {
     return true;
 }
 
-bool ggml_rq_get_signs(enum ggml_type type, float out[32]) {
+static _Atomic(const float *) rq_signs_cached[3];
+
+static const float * rq_signs_effective(enum ggml_type type) {
     struct rq_signs_slot * slot = rq_signs_slot_for(type);
-    if (slot == NULL || out == NULL) {
-        return false;
+    if (slot == NULL) {
+        return NULL;
+    }
+    const int slot_index = (int) (slot - rq_signs_slots);
+    const float * cached = atomic_load_explicit(&rq_signs_cached[slot_index], memory_order_acquire);
+    if (cached != NULL) {
+        return cached;
     }
     ggml_critical_section_start();
     if (!slot->effective_computed) {
@@ -6523,23 +6519,36 @@ bool ggml_rq_get_signs(enum ggml_type type, float out[32]) {
         slot->effective_computed = true;
     }
     slot->in_use = true;
-    memcpy(out, slot->effective, sizeof(slot->effective));
+    cached = slot->effective;
+    atomic_store_explicit(&rq_signs_cached[slot_index], cached, memory_order_release);
     ggml_critical_section_end();
+    return cached;
+}
+
+bool ggml_rq_get_signs(enum ggml_type type, float out[32]) {
+    if (out == NULL) {
+        return false;
+    }
+    const float * effective = rq_signs_effective(type);
+    if (effective == NULL) {
+        return false;
+    }
+    memcpy(out, effective, 32 * sizeof(float));
     return true;
 }
 
-static volatile int g_rq_q8_rot = -1;
+static _Atomic int g_rq_q8_rot = -1;
 
 void ggml_rq_set_q8_rot(bool enabled) {
-    g_rq_q8_rot = enabled ? 1 : 0;
+    atomic_store_explicit(&g_rq_q8_rot, enabled ? 1 : 0, memory_order_release);
 }
 
 bool ggml_rq_q8_rot_enabled(void) {
-    int v = g_rq_q8_rot;
+    int v = atomic_load_explicit(&g_rq_q8_rot, memory_order_acquire);
     if (v < 0) {
         const char * env = getenv("GGML_CUDA_MX_ROT");
         v = (env != NULL && atoi(env) != 0) ? 1 : 0;
-        g_rq_q8_rot = v;
+        atomic_store_explicit(&g_rq_q8_rot, v, memory_order_release);
     }
     return v != 0;
 }

@@ -1,4 +1,4 @@
-// Runtime proof that RQ2/RQ3/RQ4/RQFP4 never take fused-GLU or few-row MMQ
+// Runtime proof that RQ2/RQ3/RQ4/RQFP4/RQ3P16 never take fused-GLU or few-row MMQ
 // paths: a gate/up + GLU graph is built on CPU and CUDA and compared.
 // n=1 exercises MMVQ/fusion eligibility, n=4 the few-row eligibility range,
 // n=64 full MMQ. Any fused/few-row RQ route asserts or fails the NMSE bound.
@@ -56,11 +56,16 @@ static std::vector<float> run(ggml_backend_t be, const std::vector<uint8_t> & wg
 }
 
 static bool diff(const std::vector<float> & a, const std::vector<float> & b, const char * label) {
-    double num=0, den=0, mx=0;
-    for (size_t i=0;i<a.size();++i) { double d=(double)b[i]-a[i]; num+=d*d; den+=(double)a[i]*a[i]; mx=std::max(mx,std::fabs(d)); }
+    double num=0, den=0, mx=0, refmax=0;
+    for (size_t i=0;i<a.size();++i) {
+        double d=(double)b[i]-a[i];
+        num+=d*d; den+=(double)a[i]*a[i];
+        mx=std::max(mx,std::fabs(d));
+        refmax=std::max(refmax,std::fabs((double)a[i]));
+    }
     double nmse = den > 0 ? num/den : (num > 0 ? INFINITY : 0);
-    bool ok = mx <= 100.0 && std::isfinite(nmse) && nmse <= 1e-2;
-    std::printf("[%-42s] n=%zu max=%.3e nmse=%.3e -> %s\n", label, a.size(), mx, nmse, ok?"PASS":"FAIL");
+    bool ok = mx <= 0.01 * refmax && std::isfinite(nmse) && nmse <= 1e-2;
+    std::printf("[%-42s] n=%zu max=%.3e refmax=%.3e nmse=%.3e -> %s\n", label, a.size(), mx, refmax, nmse, ok?"PASS":"FAIL");
     return ok;
 }
 
@@ -80,7 +85,7 @@ int main(void) {
     if (!cuda) { std::puts("CUDA backend not found; skipping"); return 0; }
     if (!cpu) cpu=ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     GGML_ASSERT(cpu);
-    const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4};
+    const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4, GGML_TYPE_RQ3P16};
     const int64_t ns[] = {1,4,64};
     bool ok=true;
     for (ggml_type t : types) for (int64_t n : ns) {

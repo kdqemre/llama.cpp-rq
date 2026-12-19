@@ -2,6 +2,22 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.4.1] - 2026-12-20
+
+### Fixed
+
+- Thread-safe RQ sign-mask cache initialization and atomic access to the legacy `rq.q8_rot` flag; RQ3P16 now resolves the shared RQ3 sign slot through the sign API; RQFP4 validation checks both `d` and `dmin` FP16 fields.
+- CUDA: RQ8/rotated-Q8_0 `MUL_MAT_ID` no longer takes a few-row MMQ path that bypasses activation rotation; the FP16-shadow path requires an FP32 destination; RQ/RQ8 matrices reject BF16 `src1` instead of asserting; RQ3P16 is now covered by the CPU/CUDA sync regression test.
+- Quantizer: architecture precision floors now cover the RQ8/NVFP4/RQFP4/RQFP4_K_XL early returns; NVFP4 falls back to Q5_0 for non-block-64 shapes; legacy Q8R source tensors are dequantized with the inverse RHT during requantization; `--quant-stats` logs computed statistics.
+- CPU backend: explicit unrotated Q8_0 activations are rejected for RQ8 weights; RQ `OUT_PROD` sources are supported; unsupported quantized-destination RQ copy/add combinations are rejected.
+- Tooling: converters prefer in-tree `gguf-py`, preserve input rotation metadata and alignment/split rules, support F16 control output and CLI help for MXINT8, recognize all 149–152 fork tensor types (including endian byteswap), and validate tokenizer LFS fixtures. Qwen3MoE fused-tensor registration and the duplicate NemoChonk tensor entry from the merge were removed.
+- Tests: full CUDA CTest suite passes 87/87 and the RQ label passes 10/10; targeted CPU tests and architecture checks pass. RQ3P16 sync coverage uses scale-aware max-error tolerance (1% of reference max) while keeping the NMSE bound.
+- Documentation: corrected release-archive, upstream-version example, and `rq-v1.0.0` date wording.
+
+### Compatibility
+
+- Upstream base remains `055a5ff6d`; existing RQ tensor and file-type IDs are unchanged.
+
 ## [rq-v1.4.0] - 2026-12-19
 
 ### Changed
@@ -12,7 +28,7 @@ All notable changes to the RQ fork are documented here. This project uses indepe
 ### Compatibility
 
 - Existing RQ tensor and file-type IDs are unchanged. Standard upstream `llama.cpp` still cannot load RQ tensor/file types.
-- Validated on the merged tree: CPU `test-rq2-cpu`, `test-quantize-fns`, `test-quantize-target`, `test-mtmd-impl`, `test-backend-ops --check-groups`, and `test-llama-archs -a nemochonk` passed; CUDA `ctest -L rq` passed 10/10. End-to-end 0.8B RQ3P16_K_L CUDA PPL (`9.3178`) matched CPU (`9.3016`), and all shipped RQ presets loaded and ran in CUDA smoke tests.
+- CUDA `ctest -L rq` passed 10/10 at release; end-to-end 0.8B RQ3P16_K_L CUDA PPL (`9.3178`) matched CPU (`9.3016`), and all shipped RQ presets loaded and ran in CUDA smoke tests. Full-suite and CPU validation plus follow-up fixes are recorded under `rq-v1.4.1`.
 
 ## [rq-v1.3.0] - 2026-12-19
 
@@ -53,7 +69,7 @@ All notable changes to the RQ fork are documented here. This project uses indepe
 
 - Upstream base remains `4066b9d40`; existing RQ tensor and file-type IDs are unchanged.
 
-## [rq-v1.0.0] - Unreleased
+## [rq-v1.0.0] - 2026-12-12
 
 ### Added
 
@@ -83,6 +99,6 @@ All notable changes to the RQ fork are documented here. This project uses indepe
 
 - `RQ2`/`RQ3`/`RQ4`/`RQFP4` ignore `--imatrix`; the flag warns, and only non-RQ tensors in a mixed recipe honor it.
 - `RQFP4_K_XL` is a dense-27B 24 GB recipe. It does not fit Qwen4-35B-A3B at 32K with MTP and CPU PLE; the verified 35B recipe is the `RQ4_K_L`-style M1 core with PLE in RAM.
-- Published CUDA binaries are architecture-specific; the validated RTX 4090 build uses `sm_89`.
+- CUDA builds are architecture-specific; the validated RTX 4090 build uses `sm_89`.
 - The Phase 14B strict gate did not clear `RQFP4_K_XL` on `-b 8` p99 (+2.3% vs `RQ4_K_L`) or b8 PPL (+0.48%); b512 tails passed. The recipe was approved for the 24 GB quality/size tradeoff.
-- Release binaries are attached to `rq-v*` GitHub Releases; no binaries are committed to the Git tree.
+- Release archives are not currently attached to `rq-v*` tags; build from source. No binaries are committed to the Git tree.

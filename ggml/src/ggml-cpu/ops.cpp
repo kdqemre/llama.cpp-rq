@@ -5057,6 +5057,12 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_RQ2:
+        case GGML_TYPE_RQ3:
+        case GGML_TYPE_RQ3P16:
+        case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQFP4:
+        case GGML_TYPE_RQ8:
             {
                 ggml_compute_forward_out_prod_q_f32(params, dst);
             } break;

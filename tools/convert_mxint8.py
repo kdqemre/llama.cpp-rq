@@ -7,16 +7,23 @@ Encoding:
   For each block the converter searches neighboring scale bytes around absmax/127
   and picks the one minimizing block MSE, then rounds q = clip(rint(w/scale), -127, 127).
 """
-import json, os, sys
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+# Match the HF converter: prefer the in-tree gguf-py package unless disabled.
+if os.environ.get('NO_LOCAL_GGUF') is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'gguf-py'))
+
 import numpy as np
 import gguf
-import gguf.quants as gq
-MX = 152
-gq.GGML_QUANT_SIZES[MX] = (32, 33)
+from gguf.constants import GGMLQuantizationType
+
+MX_TYPE = GGMLQuantizationType.MXINT8
 E0 = 19
 
-def words_from_raw(raw):
-    return np.ascontiguousarray(raw).view(np.uint16).reshape(-1)
 
 def enc_scale_byte(s_ideal):
     l = np.log2(np.maximum(s_ideal, 1e-30), dtype=np.float32) + E0
@@ -29,12 +36,14 @@ def enc_scale_byte(s_ideal):
     e = np.clip(e, 0, 15)
     return ((e << 4) | m).astype(np.int32)
 
+
 def dec_scale_byte(sc):
     sc = np.asarray(sc, dtype=np.int32)
     e = (sc >> 4) & 15
     m = sc & 15
     bits = (((e - E0 + 127).astype(np.int32)) << 23) | (m << 19)
     return bits.view(np.float32)
+
 
 def quant_block(W, offsets=(-2, -1, 0, 1, 2)):
     W = np.asarray(W, dtype=np.float32)
@@ -59,75 +68,106 @@ def quant_block(W, offsets=(-2, -1, 0, 1, 2)):
             best_dec[upd] = d[upd]
     return best_codes, best_sc, best_dec
 
-def quant_tensor(words, nrows, k, control=False):
+
+def quant_tensor(W, control=False):
+    W = np.asarray(W, dtype=np.float32)
+    nrows, k = W.shape
     nb = k // 32
-    flat = np.asarray(words, dtype=np.uint16).reshape(nrows, k).reshape(-1, 32)
+    flat = W.reshape(-1, 32)
     codes = np.zeros((flat.shape[0], 32), dtype=np.uint8)
     scales = np.zeros(flat.shape[0], dtype=np.uint8)
     dec = np.zeros(flat.shape, dtype=np.float32)
     step = 32768
     for s in range(0, flat.shape[0], step):
         e = min(flat.shape[0], s + step)
-        b = flat[s:e]
-        wf = ((b.astype(np.uint32) << 16).view(np.float32)).astype(np.float32)
-        c, sc, d = quant_block(wf)
-        codes[s:e] = c; scales[s:e] = sc; dec[s:e] = d
+        c, sc, d = quant_block(flat[s:e])
+        codes[s:e] = c
+        scales[s:e] = sc
+        dec[s:e] = d
     if control:
-        u = dec.astype(np.float32).view(np.uint32)
-        lsb = (u >> 16) & 1
-        u2 = u + 0x7FFF + lsb
-        dec_words = (u2 >> 16).astype(np.uint16).reshape(nrows, k)
-        return dec_words
+        return dec.reshape(nrows, k)
     code_rows = codes.reshape(nrows, nb, 32)
     scale_rows = scales.reshape(nrows, nb)
     packed = np.concatenate([code_rows, scale_rows[:, :, None]], axis=2).reshape(nrows, nb * 33)
     return packed
 
-mode = sys.argv[1]
-IN, OUT = sys.argv[2], sys.argv[3]
-assert mode in ("candidate", "control")
-exclude_embed = os.environ.get("MX_KEEP_EMBD", "0") == "1"
-reader = gguf.GGUFReader(IN)
-arch = reader.fields["general.architecture"].contents()
-writer = gguf.GGUFWriter(OUT, arch=arch, endianess=reader.endianess)
-for field in reader.fields.values():
-    if field.name == "general.architecture" or field.name.startswith("GGUF."):
-        continue
-    vt = field.types[0]
-    st = field.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
-    writer.add_key_value(field.name, field.contents(), vt, sub_type=st)
 
-payloads = []
-conv = 0
-for t in reader.tensors:
-    raw = t.data
-    eligible = (t.tensor_type.name in ("BF16", "F16") and len(t.shape) == 2 and
-                not (exclude_embed and t.name in ("token_embd.weight", "output.weight")))
-    if eligible:
-        nrows = int(raw.shape[0])
-        k = int(raw.shape[1]) // 2 if t.tensor_type.name == "BF16" else int(raw.shape[1])
-        if k % 32 == 0:
-            if t.tensor_type.name == "BF16":
-                words = words_from_raw(raw)
-            else:
-                f = np.asarray(raw, dtype=np.float32)
-                u = f.view(np.uint32); lsb = (u >> 16) & 1; u2 = u + 0x7FFF + lsb
-                words = (u2 >> 16).astype(np.uint16).reshape(-1)
-            out = quant_tensor(words, nrows, k, control=(mode == "control"))
-            if mode == "candidate":
-                payloads.append((t.name, MX, out.shape, np.dtype(np.uint8), out.reshape(-1)))
-            else:
-                db = np.ascontiguousarray(out.astype(np.dtype('<u2'))).view(np.uint8)
-                payloads.append((t.name, int(t.tensor_type), db.shape, np.dtype(np.uint8), db.reshape(-1)))
-            conv += 1
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('mode', choices=('candidate', 'control'))
+    ap.add_argument('input')
+    ap.add_argument('output')
+    ap.add_argument('--keep-embed', action='store_true',
+                    help='preserve token_embd.weight and output.weight')
+    args = ap.parse_args()
+
+    exclude_embed = args.keep_embed or os.environ.get('MX_KEEP_EMBD', '0') == '1'
+    reader = gguf.GGUFReader(args.input)
+
+    for field in reader.fields.values():
+        if field.name == 'split.count':
+            try:
+                if int(field.contents()) > 1:
+                    raise SystemExit('split GGUF inputs are not supported; merge shards before conversion')
+            except SystemExit:
+                raise
+            except Exception:
+                pass
+
+    arch = reader.fields['general.architecture'].contents()
+    writer = gguf.GGUFWriter(args.output, arch=arch, endianess=reader.endianess)
+    if reader.alignment != 32:
+        writer.add_custom_alignment(reader.alignment)
+    for field in reader.fields.values():
+        if field.name in ('general.architecture', 'general.alignment') or field.name.startswith('GGUF.') or field.name.startswith('split.'):
             continue
-    payloads.append((t.name, int(t.tensor_type), raw.shape, raw.dtype, raw.reshape(-1)))
+        vt = field.types[0]
+        st = field.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
+        writer.add_key_value(field.name, field.contents(), vt, sub_type=st)
 
-for name, typ, shape, dtype, data in payloads:
-    writer.add_tensor_info(name, shape, dtype, data.nbytes, raw_dtype=typ)
-writer.write_header_to_file(); writer.write_kv_data_to_file(); writer.write_ti_data_to_file()
-for _, _, _, _, data in payloads:
-    writer.write_tensor_data(data)
-writer.close()
-print(json.dumps({"mode": mode, "out": OUT, "converted": conv,
-                  "out_tensor_bytes": int(sum(p[4].nbytes for p in payloads))}, indent=2))
+    payloads = []
+    conv = 0
+    for t in reader.tensors:
+        raw = t.data
+        eligible = (t.tensor_type.name in ('BF16', 'F16') and len(t.shape) == 2 and
+                    not (exclude_embed and t.name in ('token_embd.weight', 'output.weight')))
+        if eligible:
+            nrows = int(raw.shape[0])
+            k = int(raw.shape[1]) // 2 if t.tensor_type.name == 'BF16' else int(raw.shape[1])
+            if k % 32 == 0:
+                if t.tensor_type.name == 'BF16':
+                    words = np.asarray(raw).view(np.uint16)
+                    W = ((words.astype(np.uint32) << 16).view(np.float32)).reshape(nrows, k)
+                else:
+                    W = np.asarray(raw, dtype=np.float32).reshape(nrows, k)
+                out = quant_tensor(W, control=(args.mode == 'control'))
+                if args.mode == 'candidate':
+                    payloads.append((t.name, int(MX_TYPE), out.shape, np.dtype(np.uint8), out.reshape(-1)))
+                elif t.tensor_type.name == 'BF16':
+                    u = out.astype(np.float32).view(np.uint32)
+                    lsb = (u >> 16) & 1
+                    u2 = u + 0x7FFF + lsb
+                    words_out = (u2 >> 16).astype(np.uint16).reshape(nrows, k)
+                    db = np.ascontiguousarray(words_out.astype(np.dtype('<u2'))).view(np.uint8)
+                    payloads.append((t.name, int(t.tensor_type), db.shape, np.dtype(np.uint8), db.reshape(-1)))
+                else:
+                    db = np.ascontiguousarray(out.astype(np.float16)).view(np.uint8)
+                    payloads.append((t.name, int(t.tensor_type), db.shape, np.dtype(np.uint8), db.reshape(-1)))
+                conv += 1
+                continue
+        payloads.append((t.name, int(t.tensor_type), raw.shape, raw.dtype, raw.reshape(-1)))
+
+    for name, typ, shape, dtype, data in payloads:
+        writer.add_tensor_info(name, shape, dtype, data.nbytes, raw_dtype=typ)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_ti_data_to_file()
+    for _, _, _, _, data in payloads:
+        writer.write_tensor_data(data)
+    writer.close()
+    print(json.dumps({'mode': args.mode, 'out': args.output, 'converted': conv,
+                      'out_tensor_bytes': int(sum(p[4].nbytes for p in payloads))}, indent=2))
+
+
+if __name__ == '__main__':
+    main()

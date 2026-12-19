@@ -71,5 +71,5 @@ SameTop-1: baseline EN 96.471%, TR 91.569%; M1 EN 97.451%, TR 91.373%. PPL: base
 
 - KLD is evaluated against frozen BF16 next-token logits; no calibration set was used for the RQ formats.
 - `RQ2`/`RQ3`/`RQ4`/`RQFP4` ignore `--imatrix`; non-RQ tensors in a mixed recipe still honor it.
-- Published binaries are architecture-specific. RTX 4090 measurements use `sm_89`; build for your GPU's compute capability.
+- CUDA builds are architecture-specific. RTX 4090 measurements use `sm_89`; build for your GPU's compute capability.
 - The `RQFP4_K_XL` preset is a dense-27B 24 GB recipe. It is not the Qwen4-35B-A3B recipe; the 35B MoE uses the M1/RQ4_K_L-style core with PLE in RAM for 32K + MTP.

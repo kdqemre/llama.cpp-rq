@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 extern "C" void ggml_vec_dot_rq2_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 extern "C" void ggml_cpu_init(void);
@@ -89,10 +91,30 @@ int main(void) {
         c_ok &= !ggml_rq_set_signs(GGML_TYPE_RQ4, pat_b);   // conflicts after use
         c_ok &= !ggml_rq_set_signs(GGML_TYPE_RQ4, "++");    // malformed
         c_ok &= !ggml_rq_set_signs(GGML_TYPE_Q4_K, pat_a);  // unsupported type
+        c_ok &= ggml_rq_set_signs(GGML_TYPE_RQ3P16, pat_a); // shares RQ3 slot
+        c_ok &= ggml_rq_get_signs(GGML_TYPE_RQ3P16, out);
+        for (int i = 0; i < 32; ++i) c_ok &= (out[i] == (pat_a[i] == '+' ? 1.0f : -1.0f));
+        c_ok &= !ggml_rq_set_signs(GGML_TYPE_RQ3P16, pat_b);
         printf("(c) sign API set/get/idempotent/conflict/malformed: %s\n", c_ok ? "PASS" : "FAIL");
     }
 
-    bool ok = (nmse_rt < 0.15) && (rel < 1e-4) && (expect_sz == (size_t)nbytes) && c_ok;
+    bool v_ok = true;
+    {
+        block_rqfp4 b{};
+        v_ok &= ggml_validate_row_data(GGML_TYPE_RQFP4, &b, sizeof(b));
+        const uint16_t inf_bits = 0x7c00;
+        for (int field = 0; field < 4; ++field) {
+            block_rqfp4 bad = b;
+            if (field == 0) std::memcpy(&bad.d[0],    &inf_bits, sizeof(inf_bits));
+            if (field == 1) std::memcpy(&bad.d[1],    &inf_bits, sizeof(inf_bits));
+            if (field == 2) std::memcpy(&bad.dmin[0], &inf_bits, sizeof(inf_bits));
+            if (field == 3) std::memcpy(&bad.dmin[1], &inf_bits, sizeof(inf_bits));
+            v_ok &= !ggml_validate_row_data(GGML_TYPE_RQFP4, &bad, sizeof(bad));
+        }
+        printf("(d) RQFP4 d/dmin finite validation: %s\n", v_ok ? "PASS" : "FAIL");
+    }
+
+    bool ok = (nmse_rt < 0.15) && (rel < 1e-4) && (expect_sz == (size_t)nbytes) && c_ok && v_ok;
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

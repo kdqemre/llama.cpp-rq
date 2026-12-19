@@ -2,10 +2,9 @@
 
 <img width="2160" height="864" alt="RQ banner" src="https://github.com/user-attachments/assets/7020be39-08c7-467e-9772-dfb4822ceeb2" />
 
-[![Release](https://img.shields.io/github/v/release/kdqemre/llama.cpp-rq?label=release&color=brightgreen)](https://github.com/kdqemre/llama.cpp-rq/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-**Latest release:** [`rq-v1.4.0`](https://github.com/kdqemre/llama.cpp-rq/releases) · **Upstream llama.cpp base:** `055a5ff6d`
+**Latest tag:** [`rq-v1.4.1`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.4.1) · **Upstream llama.cpp base:** `055a5ff6d`
 
 Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, `RQFP4`, native `RQ8`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
@@ -47,11 +46,11 @@ cmake --build build-cpu --config Release -j \
   --target llama-server llama-cli llama-completion llama-quantize llama-bench
 ```
 
-Pre-built Linux CUDA and AVX2 CPU archives are planned for each `rq-v*` release. Until the first release is tagged, build from source. Check the fork version with:
+Pre-built archives are not currently attached to the `rq-v*` tags; build from source using the instructions below. Check the fork version with:
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.4.0 (upstream base 055a5ff6d)
+# rq-version: rq-v1.4.1 (upstream base 055a5ff6d)
 ```
 
 ## Quantize and run
@@ -99,8 +98,8 @@ All numbers are from an RTX 4090 24 GB. Speeds are **not comparable across power
 Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`, `149`, `150`, `153`): `RQ8` uses `GGML_TYPE_RQ8 = 153` and `LLAMA_FTYPE_MOSTLY_RQ8 = 149`. The legacy Q8R profile (`Q8_0` tensors plus `rq.q8_rot=true`) remains supported. Use this fork or a binary built from it. The runtime emits both the upstream version line and the fork line:
 
 ```text
-version: 1.1.1-dev (build ..., commit ...)
-rq-version: rq-v1.4.0 (upstream base 055a5ff6d)
+version: 1.2.0-dev (build ..., commit ...)
+rq-version: rq-v1.4.1 (upstream base 055a5ff6d)
 ```
 
 Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; do not renumber either. See [`CHANGELOG.md`](CHANGELOG.md) for the compatibility policy.
@@ -108,8 +107,8 @@ Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `
 ## Validation status
 
 - CUDA kernels validated on RTX 4090 (`sm_89`); CPU build and RQ tests are exercised in CI-style local builds.
-- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.4.0`).
-- Pre-built binaries are not committed to Git. Release archives are attached to `rq-v*` tags.
+- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.4.1`).
+- Pre-built binaries are not committed to Git. Release tags mark source snapshots; build from source unless a binary is attached to a release.
 
 ## Reporting issues
 

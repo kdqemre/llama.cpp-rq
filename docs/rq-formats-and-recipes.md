@@ -1,6 +1,6 @@
 # RQ formats and recipes
 
-This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.4.0`**; latest merged upstream base: **`055a5ff6d`** (upstream `llama.cpp`, 2026-12-19).
+This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.4.1`**; latest merged upstream base: **`055a5ff6d`** (upstream `llama.cpp`, 2026-12-19).
 
 ## Why rotation
 
@@ -102,7 +102,7 @@ For a multi-architecture build, pass the target architectures explicitly, for ex
 -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"
 ```
 
-RTX 4090 validation used `sm_89`. Published CUDA binaries are architecture-specific; build for your GPU's compute capability. `third_party/cutlass/include` is bundled and auto-detected by CMake for the RQ8/Q8R FP16-shadow prefill path; without CUTLASS the CUDA backend falls back to the int8 MMQ/MMVQ path.
+RTX 4090 validation used `sm_89`. CUDA builds are architecture-specific; build for your GPU's compute capability. `third_party/cutlass/include` is bundled and auto-detected by CMake for the RQ8/Q8R FP16-shadow prefill path; without CUTLASS the CUDA backend falls back to the int8 MMQ/MMVQ path.
 
 ## MoE note
 

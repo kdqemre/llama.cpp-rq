@@ -234,7 +234,8 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     const size_t nelements,
     const int nthread
 ) {
-    const ggml_type_traits * qtype = ggml_get_type_traits(type);
+    const ggml_type_traits * qtype = ggml_get_type_traits(
+        type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled() ? GGML_TYPE_RQ8 : type);
     if (ggml_is_quantized(type) || ggml_needs_scale(type)) {
         if (qtype->to_float == nullptr) {
             throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
@@ -478,7 +479,8 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_RQ2:
         case GGML_TYPE_RQ3:    return GGML_TYPE_Q4_0;
         case GGML_TYPE_RQ4:
-        case GGML_TYPE_RQFP4:  return GGML_TYPE_Q5_0;
+        case GGML_TYPE_RQFP4:
+        case GGML_TYPE_NVFP4:  return GGML_TYPE_Q5_0;
         case GGML_TYPE_RQ3P16: return GGML_TYPE_Q8_0;
         case GGML_TYPE_RQ8:    return GGML_TYPE_Q8_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
@@ -540,25 +542,47 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
 
+    auto apply_arch_precision_floors = [&](ggml_type t) -> ggml_type {
+        if (arch == LLM_ARCH_GLM5_NEXT && (
+            name.find("attn_q_a")      != std::string::npos ||
+            name.find("attn_q_b")      != std::string::npos ||
+            name.find("nextn.eh_proj") != std::string::npos)) {
+            switch (t) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_BF16:
+                case GGML_TYPE_F16:
+                    break;
+                default:
+                    return GGML_TYPE_Q8_0;
+            }
+        }
+        if (arch == LLM_ARCH_MUSE_SPARK && (category == TENSOR_CATEGORY_FFN_LATENT || category == TENSOR_CATEGORY_ATTENTION_GATE)) {
+            if (ggml_is_quantized(t) && bits_per_weight(t) < bits_per_weight(GGML_TYPE_Q8_0)) {
+                return GGML_TYPE_Q8_0;
+            }
+        }
+        return t;
+    };
+
     // RQ8: rotated Q8_0 for every tensor that the Q8_0 recipe would quantize
     // (including token embeddings, which use the inverse-RHT GET_ROWS path).
     // Manual tensor overrides are applied before this function and bypass it.
     if (ftype == LLAMA_FTYPE_MOSTLY_RQ8) {
-        return GGML_TYPE_RQ8;
+        return apply_arch_precision_floors(GGML_TYPE_RQ8);
     }
     // NVFP4: every allowed 2d/3d weight tensor, explicit overrides handled by the caller.
     if (ftype == LLAMA_FTYPE_MOSTLY_NVFP4) {
-        return GGML_TYPE_NVFP4;
+        return apply_arch_precision_floors(GGML_TYPE_NVFP4);
     }
     // RQFP4: every allowed 2d/3d weight tensor; get_rows/SSM tensors stay Q6_K.
     if (ftype == LLAMA_FTYPE_MOSTLY_RQFP4) {
         if (category == TENSOR_CATEGORY_TOKEN_EMBD || category == TENSOR_CATEGORY_OUTPUT) {
-            return GGML_TYPE_Q6_K;
+            return apply_arch_precision_floors(GGML_TYPE_Q6_K);
         }
         if (name.find(".ssm_") != std::string::npos) {
-            return GGML_TYPE_Q6_K;
+            return apply_arch_precision_floors(GGML_TYPE_Q6_K);
         }
-        return GGML_TYPE_RQFP4;
+        return apply_arch_precision_floors(GGML_TYPE_RQFP4);
     }
     // RQFP4_K_XL: RQFP4 core with Q6 tail roles/MTP, Q8 embeddings/output.
     // Manual --tensor-type overrides are applied before this function and bypass it.
@@ -567,29 +591,29 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         const bool mtp = name.find("nextn.") != std::string::npos ||
             (sscanf(name.c_str(), "blk.%d.", &i_layer) == 1 &&
              i_layer >= (int) qs.model.hparams.n_layer());
-        if (mtp) return GGML_TYPE_Q6_K;
+        if (mtp) return apply_arch_precision_floors(GGML_TYPE_Q6_K);
         if (category == TENSOR_CATEGORY_TOKEN_EMBD || category == TENSOR_CATEGORY_OUTPUT) {
-            return GGML_TYPE_Q8_0;
+            return apply_arch_precision_floors(GGML_TYPE_Q8_0);
         }
-        if (name.find(".ssm_") != std::string::npos) return GGML_TYPE_Q6_K;
+        if (name.find(".ssm_") != std::string::npos) return apply_arch_precision_floors(GGML_TYPE_Q6_K);
         if (category == TENSOR_CATEGORY_FFN_GATE || category == TENSOR_CATEGORY_FFN_UP) {
-            return GGML_TYPE_RQFP4;
+            return apply_arch_precision_floors(GGML_TYPE_RQFP4);
         }
         if (category == TENSOR_CATEGORY_FFN_DOWN || category == TENSOR_CATEGORY_ATTENTION_QKV ||
             category == TENSOR_CATEGORY_ATTENTION_V || category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
-            return GGML_TYPE_Q6_K;
+            return apply_arch_precision_floors(GGML_TYPE_Q6_K);
         }
         if (category == TENSOR_CATEGORY_ATTENTION_Q || category == TENSOR_CATEGORY_ATTENTION_K) {
-            return GGML_TYPE_RQ4;
+            return apply_arch_precision_floors(GGML_TYPE_RQ4);
         }
-        return GGML_TYPE_RQFP4;
+        return apply_arch_precision_floors(GGML_TYPE_RQFP4);
     }
     // RQ3_K_L (R2-RQ4): the quantizable SSM projections are part of the RQ4 layer set.
     if (ftype == LLAMA_FTYPE_MOSTLY_RQ3_K_L && (
             name.find(".ssm_alpha.weight") != std::string::npos ||
             name.find(".ssm_beta.weight")  != std::string::npos ||
             name.find(".ssm_out.weight")   != std::string::npos)) {
-        return GGML_TYPE_RQ4;
+        return apply_arch_precision_floors(GGML_TYPE_RQ4);
     }
 
     auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
@@ -4124,6 +4148,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
+                }
+                if (do_stats && n_stats_rows > 0) {
+                    LLAMA_LOG_INFO("stats: nmse=%.6f maxerr=%.6f zero16=%.6f bias_rms=%.6f rows=%" PRId64 "\n",
+                        s_nmse / n_stats_rows, s_maxerr / n_stats_rows, s_zero / n_stats_rows,
+                        std::sqrt(s_bias / n_stats_rows), n_stats_rows);
                 }
                 LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
             }

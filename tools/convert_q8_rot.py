@@ -24,10 +24,15 @@ rotation is new.
 """
 import argparse
 import json
+import os
 import re
 import struct
 import sys
 from pathlib import Path
+
+# Match the HF converter: prefer the in-tree gguf-py package unless disabled.
+if os.environ.get('NO_LOCAL_GGUF') is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'gguf-py'))
 
 import numpy as np
 import gguf
@@ -175,6 +180,7 @@ def optimize_weights_gpu(wr, Hrot, beta, maxflips, passes, device):
 
 
 def main():
+    global SIGNS, RMAT
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('input')
     ap.add_argument('output')
@@ -201,6 +207,45 @@ def main():
             return False
         return True
 
+    reader = gguf.GGUFReader(args.input)
+
+    for field in reader.fields.values():
+        if field.name == 'split.count':
+            try:
+                if int(field.contents()) > 1:
+                    raise SystemExit('split GGUF inputs are not supported; merge shards before conversion')
+            except SystemExit:
+                raise
+            except Exception:
+                pass
+
+    input_signs = None
+    input_q8_rot = False
+    for field in reader.fields.values():
+        if field.name == 'rq.signs.rq4':
+            try:
+                pat = field.contents()
+            except Exception:
+                pat = None
+            if not isinstance(pat, str) or len(pat) != 32 or any(c not in '+-' for c in pat):
+                raise SystemExit('invalid rq.signs.rq4 metadata in input')
+            input_signs = np.array([1.0 if c == '+' else -1.0 for c in pat], dtype=np.float32)
+        elif field.name == 'rq.q8_rot':
+            try:
+                input_q8_rot = bool(field.contents())
+            except Exception:
+                input_q8_rot = False
+
+    env_signs = os.environ.get('RQ4_SIGNS')
+    signs = get_signs()
+    if env_signs is not None:
+        if input_signs is not None and not np.array_equal(signs, input_signs):
+            raise SystemExit('RQ4_SIGNS conflicts with input rq.signs.rq4 metadata')
+    elif input_signs is not None:
+        signs = input_signs
+    SIGNS = signs
+    RMAT = (H32 * SIGNS[None, :]).astype(np.float32)
+
     cov = load_cov_rot(args.cov) if args.cov else {}
     if args.cov:
         import torch
@@ -209,9 +254,10 @@ def main():
     else:
         device = None
 
-    reader = gguf.GGUFReader(args.input)
     arch = reader.fields['general.architecture'].contents()
     writer = gguf.GGUFWriter(args.output, arch=arch, endianess=reader.endianess)
+    if reader.alignment != 32:
+        writer.add_custom_alignment(reader.alignment)
     out_type = GGMLQuantizationType.Q8_0 if args.legacy_q8r else GGMLQuantizationType.RQ8
     orig_file_type = None
     for field in reader.fields.values():
@@ -221,16 +267,11 @@ def main():
             except Exception:
                 orig_file_type = None
             continue
-        if field.name in ('general.architecture', 'rq.q8_rot', 'rq.signs.rq4') or field.name.startswith('GGUF.'):
+        if field.name in ('general.architecture', 'rq.q8_rot', 'rq.signs.rq4', 'general.alignment') or field.name.startswith('GGUF.') or field.name.startswith('split.'):
             continue
         vt = field.types[0]
         st = field.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
         writer.add_key_value(field.name, field.contents(), vt, sub_type=st)
-    if args.legacy_q8r:
-        writer.add_bool('rq.q8_rot', True)
-    if np.any(SIGNS != DEFAULT_SIGNS):
-        pat = ''.join('+' if v > 0 else '-' for v in SIGNS)
-        writer.add_key_value('rq.signs.rq4', pat, gguf.GGUFValueType.STRING)
 
     payloads = []
     converted = 0
@@ -238,11 +279,14 @@ def main():
     flipped_blocks = 0
     total_flips = 0
     unselected_2d_16 = False
+    unselected_2d_non_rq8 = False
     for t in reader.tensors:
         raw = t.data
         selected = tensor_selected(t.name)
-        if not selected and t.tensor_type.name in ('BF16', 'F16') and len(t.shape) == 2:
-            unselected_2d_16 = True
+        if len(t.shape) == 2 and t.tensor_type.name != 'RQ8' and not (selected and t.tensor_type.name in ('BF16', 'F16')):
+            unselected_2d_non_rq8 = True
+            if not selected and t.tensor_type.name in ('BF16', 'F16'):
+                unselected_2d_16 = True
         if selected and t.tensor_type.name in ('Q8_0', 'RQ8') and len(t.shape) == 2:
             raise SystemExit(f'input already contains {t.tensor_type.name} tensor {t.name}; convert selected tensors from BF16/F16 instead')
         eligible = selected and t.tensor_type.name in ('BF16', 'F16') and len(t.shape) == 2
@@ -277,12 +321,18 @@ def main():
     if args.include and converted == 0:
         raise SystemExit('--include did not match any eligible BF16/F16 2D tensor')
     if args.legacy_q8r:
+        writer.add_bool('rq.q8_rot', True)
         if orig_file_type is not None:
             writer.add_uint32('general.file_type', orig_file_type)
     else:
+        if input_q8_rot and any(int(p[1]) == int(GGMLQuantizationType.Q8_0) for p in payloads):
+            writer.add_bool('rq.q8_rot', True)
         writer.add_uint32('general.file_type',
-                          int(LlamaFileType.MOSTLY_RQ8) if not unselected_2d_16
+                          int(LlamaFileType.MOSTLY_RQ8) if (converted > 0 and not unselected_2d_16 and not unselected_2d_non_rq8)
                           else (orig_file_type if orig_file_type is not None else int(LlamaFileType.MOSTLY_BF16)))
+    if input_signs is not None or not np.array_equal(SIGNS, DEFAULT_SIGNS):
+        pat = ''.join('+' if v > 0 else '-' for v in SIGNS)
+        writer.add_key_value('rq.signs.rq4', pat, gguf.GGUFValueType.STRING)
 
     for name, typ, shape, dtype, data in payloads:
         writer.add_tensor_info(name, shape, dtype, data.nbytes, raw_dtype=typ)
