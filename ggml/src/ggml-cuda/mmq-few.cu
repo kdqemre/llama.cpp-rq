@@ -31,6 +31,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
 static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q8_0:    return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
+        case GGML_TYPE_RQ8:     return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
         case GGML_TYPE_Q3_K:    return mmq_few_unit_size_of<GGML_TYPE_Q3_K>();
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
         case GGML_TYPE_RQ4:     return mmq_few_unit_size_of<GGML_TYPE_Q4_K>(); // byte-identical block layout
@@ -1739,6 +1740,13 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    const bool q8_rot = ggml_rq_is_q8_rot_type(src0->type);
+    ggml_tensor src0_eff;
+    if (src0->type == GGML_TYPE_RQ8) {
+        src0_eff = *src0;
+        src0_eff.type = GGML_TYPE_Q8_0;
+        src0 = &src0_eff;
+    }
     GGML_ASSERT(!ggml_cuda_is_rq_type(src0->type) || src0->type == GGML_TYPE_RQ4 ||
                 src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
                 src0->type == GGML_TYPE_RQFP4);
@@ -1820,7 +1828,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
         const bool rq_rotate = src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 ||
                                src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
-                               src0->type == GGML_TYPE_RQFP4;
+                               src0->type == GGML_TYPE_RQFP4 || q8_rot;
         const bool rq3_signs = src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16;
         const bool rq2_signs = src0->type == GGML_TYPE_RQ2;
         if (rq_rotate) {
@@ -1946,6 +1954,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
         case GGML_TYPE_Q8_0:   return 5;
+        case GGML_TYPE_RQ8:    return 5;
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;

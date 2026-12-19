@@ -410,6 +410,35 @@ static void dequantize_row_rq4_cuda(const void * vx, dst_t * y, const int64_t k,
     dequantize_block_rq4<<<nb, 32, 0, stream>>>(vx, y);
 }
 
+// RQ8 CUDA dequantize: Q8_0 block (2 B fp16 scale + 32 int8 codes) whose
+// elements are stored in the RQ4-H32/sign basis.  One warp handles one block,
+// applies the inverse RHT, and writes the original-basis values.
+template<typename dst_t>
+static __global__ void dequantize_block_rq8(const void * __restrict__ vx, dst_t * __restrict__ y, int64_t nblocks) {
+    const int lane = threadIdx.x & 31;
+    const int64_t b = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (b >= nblocks) {
+        return;
+    }
+    const block_q8_0 * x = (const block_q8_0 *) vx + b;
+    float val = (float) x->d * (float) x->qs[lane];
+    for (int step = 1; step < 32; step <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, val, step, 32);
+        val = (lane & step) ? (other - val) : (other + val);
+    }
+    val *= ggml_cuda_rq4_signs_dev[lane] * 0.1767766952966369f;
+    y[(b << 5) + lane] = ggml_cuda_cast<dst_t>(val);
+}
+
+template<typename dst_t>
+static void dequantize_row_rq8_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    ggml_cuda_rq4_init_signs();
+    GGML_ASSERT(k % QK_RQ8 == 0);
+    const int64_t nb = k / QK_RQ8;
+    const int blocks = (int) ((nb + 7) / 8);
+    dequantize_block_rq8<<<blocks, 256, 0, stream>>>(vx, y, nb);
+}
+
 // RQ3 CUDA dequantize: 256-el superblock, 8 sub-blocks of 32, WHT per sub-block.
 // 3-bit level per element: bits 0-1 in qs[gi/4] (shift 2*(gi%4)), bit 2 in
 // hmask[gi/8] (shift gi%8). Rotated-domain weight d1*L - m1, then inverse WHT.
@@ -795,6 +824,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_RQ8:
+            return dequantize_row_rq8_cuda;
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:
@@ -867,6 +898,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
                 return dequantize_block_q8_0_f16_cuda;
             }
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_RQ8:
+            return dequantize_row_rq8_cuda;
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:
@@ -936,6 +969,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_RQ8:
+            return dequantize_row_rq8_cuda;
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:

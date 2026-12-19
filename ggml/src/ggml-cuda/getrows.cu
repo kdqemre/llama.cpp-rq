@@ -5,6 +5,7 @@
 #include "rq3-signs.cuh"
 #include "rq2-signs.cuh"
 
+
 __constant__ static const float rq4_centroids_getrows_cuda[16] = {
     -2.732127f, -2.068495f, -1.617513f, -1.255729f,
     -0.941906f, -0.656424f, -0.387837f, -0.128323f,
@@ -270,6 +271,65 @@ static void get_rows_cuda_rq2(
     const size_t st12 = nb12 / sizeof(int32_t);
     k_get_rows_rq2<<<block_nums, block_dims, 0, stream>>>(
         (const block_rq2 *) src0_d, src1_d, dst_d,
+        ne00, ne11, ne12,
+        st1, st2, st3,
+        nb01, nb02, nb03,
+        st10, st11, st12);
+}
+
+template <typename dst_t>
+static __global__ void k_get_rows_q8_0_rot(
+        const block_q8_0 * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
+        const int64_t ne00, const int64_t ne11, const int64_t ne12,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    const int lane = threadIdx.x;
+    const int sp   = threadIdx.y;
+    const int64_t z = blockIdx.z;
+    if (z >= ne11*ne12) { return; }
+    const int64_t nblocks = ne00 / QK8_0;
+    const int64_t b = (int64_t) blockIdx.y * blockDim.y + sp;
+    if (b >= nblocks) { return; }
+
+    const int i10 = blockIdx.x;
+    const int i11 = z / ne12;
+    const int i12 = z % ne12;
+    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+    const block_q8_0 * x = (const block_q8_0 *) ((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03) + b;
+    dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+
+    float val = (float) x->d * (float) x->qs[lane];
+    for (int step = 1; step < 32; step <<= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, val, step, 32);
+        val = (lane & step) ? (other - val) : (other + val);
+    }
+    val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
+    dst_row[b*QK8_0 + lane] = ggml_cuda_cast<dst_t>(val);
+}
+
+template <typename dst_t>
+static void get_rows_cuda_q8_0_rot(
+        const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
+        const int64_t ne00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11, const size_t nb12,
+        const size_t nb1, const size_t nb2, const size_t nb3,
+        cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK8_0 == 0);
+    ggml_cuda_rq4_init_signs();
+    constexpr int BLOCKS_PER_WARP_BLOCK = 8;
+    const int64_t nblocks = ne00 / QK8_0;
+    const dim3 block_dims(32, BLOCKS_PER_WARP_BLOCK, 1);
+    const dim3 block_nums(ne10, (nblocks + BLOCKS_PER_WARP_BLOCK - 1) / BLOCKS_PER_WARP_BLOCK,
+                          MIN(ne11*ne12, (int64_t) UINT16_MAX));
+    const size_t st1 = nb1 / sizeof(dst_t);
+    const size_t st2 = nb2 / sizeof(dst_t);
+    const size_t st3 = nb3 / sizeof(dst_t);
+    const size_t st10 = nb10 / sizeof(int32_t);
+    const size_t st11 = nb11 / sizeof(int32_t);
+    const size_t st12 = nb12 / sizeof(int32_t);
+    k_get_rows_q8_0_rot<<<block_nums, block_dims, 0, stream>>>(
+        (const block_q8_0 *) src0_d, src1_d, dst_d,
         ne00, ne11, ne12,
         st1, st2, st3,
         nb01, nb02, nb03,
@@ -644,7 +704,16 @@ static void ggml_cuda_get_rows_switch_src0_type(
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q8_0:
-            get_rows_cuda_q<QK8_0, QR8_0, dequantize_q8_0>(src0_d, src1_d, dst_d,
+            if (ggml_rq_q8_rot_enabled()) {
+                get_rows_cuda_q8_0_rot(src0_d, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            } else {
+                get_rows_cuda_q<QK8_0, QR8_0, dequantize_q8_0>(src0_d, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            }
+            break;
+        case GGML_TYPE_RQ8:
+            get_rows_cuda_q8_0_rot(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q2_K:
@@ -723,6 +792,10 @@ static void ggml_cuda_get_rows_switch_src0_type(
             break;
         case GGML_TYPE_IQ4_XS:
             get_rows_cuda_kq<32, dst_t, dequantize_iq4_xs<dst_t>>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_MXINT8:
+            get_rows_cuda_kq<32, dst_t, dequantize_mxint8<dst_t>>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_MXFP4:

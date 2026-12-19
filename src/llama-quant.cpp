@@ -479,6 +479,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_RQ4:
         case GGML_TYPE_RQFP4:  return GGML_TYPE_Q5_0;
         case GGML_TYPE_RQ3P16: return GGML_TYPE_Q8_0;
+        case GGML_TYPE_RQ8:    return GGML_TYPE_Q8_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
@@ -525,6 +526,12 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
 
+    // RQ8: rotated Q8_0 for every tensor that the Q8_0 recipe would quantize
+    // (including token embeddings, which use the inverse-RHT GET_ROWS path).
+    // Manual tensor overrides are applied before this function and bypass it.
+    if (ftype == LLAMA_FTYPE_MOSTLY_RQ8) {
+        return GGML_TYPE_RQ8;
+    }
     // NVFP4: every allowed 2d/3d weight tensor, explicit overrides handled by the caller.
     if (ftype == LLAMA_FTYPE_MOSTLY_NVFP4) {
         return GGML_TYPE_NVFP4;
@@ -3260,6 +3267,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_0: return GGML_TYPE_Q5_0;
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;
+        case LLAMA_FTYPE_MOSTLY_RQ8: return GGML_TYPE_RQ8;
         case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
         case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;

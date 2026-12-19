@@ -165,6 +165,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_RQFP4         = 50, // Rotated FP4: uniform 16-level with per-32 FP16 scale/min (WHT), 5.0 bpw except 1d tensors
         LLAMA_FTYPE_MOSTLY_RQFP4_K_XL    = LLAMA_FTYPE_MOSTLY_RQFP4 + 100, // 5.93 bpw RQFP4 XL: Q6 tail roles/MTP, Q8 embd/output, fast RQFP4 ffn
         LLAMA_FTYPE_MOSTLY_RQ3P16_K_L    = 148, // 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)
+        LLAMA_FTYPE_MOSTLY_RQ8           = 149, // 8.50 bpw Rotated Quant 8-bit (Q8_0 blocks in RQ4-H32/sign basis)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

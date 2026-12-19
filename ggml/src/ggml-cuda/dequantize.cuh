@@ -437,6 +437,24 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const 
 }
 
 template<typename dst_t>
+static __device__ __forceinline__ void dequantize_mxint8(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    // 256-elem chunk = 8 blocks of 32 int8 codes; 32 threads -> 8 values per thread.
+    const block_mxint8 * x = (const block_mxint8 *) vx + ibs*(QK_K/QK_MXINT8);
+    const int64_t ib = tid & 7;   // block 0..7
+    const int64_t il = tid >> 3;  // quarter 0..3 within the block
+    const block_mxint8 & blk = x[ib];
+    const uint32_t sc = (uint32_t) blk.s;
+    const uint32_t e = (sc >> 4) & 15u;
+    const uint32_t m = sc & 15u;
+    const float d = __uint_as_float(((e + (127u - 19u)) << 23) | (m << 19));
+    dst_t * y = yy + 32*ib + 8*il;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        y[j] = ggml_cuda_cast<dst_t>(d * (float) (int8_t) blk.qs[8*il + j]);
+    }
+}
+
+template<typename dst_t>
 static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
     const block_mxfp4 * x = (const block_mxfp4 *) vx + ibs*(QK_K/QK_MXFP4);

@@ -218,6 +218,32 @@ typedef struct {
 } block_mxfp4;
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
 
+#define QK_MXFP8 32
+typedef struct {
+    uint8_t qs[QK_MXFP8]; // E4M3FN code words
+    uint8_t s;            // E8M0 scale byte
+} block_mxfp8;
+static_assert(sizeof(block_mxfp8) == QK_MXFP8 + 1, "wrong mxfp8 block size/padding");
+
+#define QK_MXINT8 32
+typedef struct {
+    uint8_t qs[QK_MXINT8]; // two's-complement int8 code words
+    uint8_t s;             // custom 8-bit scale: e4m4 (bits 7..4 exponent, 3..0 mantissa)
+} block_mxint8;
+static_assert(sizeof(block_mxint8) == QK_MXINT8 + 1, "wrong mxint8 block size/padding");
+
+#define QK_BF16_C12_G256 256
+typedef struct {
+    uint8_t data[400];
+} block_bf16_c12_g256;
+static_assert(sizeof(block_bf16_c12_g256) == 400, "wrong coded bf16 g256 block size");
+
+#define QK_BF16_C12_G320 320
+typedef struct {
+    uint8_t data[496];
+} block_bf16_c12_g320;
+static_assert(sizeof(block_bf16_c12_g320) == 496, "wrong coded bf16 g320 block size");
+
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales
 typedef struct {
@@ -271,6 +297,14 @@ typedef struct {
     int8_t  qs[QK8_0]; // quants
 } block_q8_0;
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
+
+// Rotated Quant 8-bit (RQ8): byte-identical Q8_0 block layout, with weights
+// stored in the RQ4-H32/sign rotated basis (w_rot = H32 @ diag(signs) @ w).
+#define QK_RQ8 QK8_0
+#define QR_RQ8 1
+#define QI_RQ8 (QK_RQ8 / (4 * QR_RQ8))
+typedef block_q8_0 block_rq8;
+static_assert(sizeof(block_rq8) == 34, "wrong rq8 block size/padding");
 
 #define QK8_1 32
 typedef struct {

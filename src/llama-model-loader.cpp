@@ -63,6 +63,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_RQ4_K_L:   name = LLAMA_FTYPE_PREFIX "RQ4_K_L - 4.50 bpw Rotated Quant 4-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQ3_K_L:   name = LLAMA_FTYPE_PREFIX "RQ3_K_L - 3.50 bpw Rotated Quant 3-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQ3P16_K_L: name = LLAMA_FTYPE_PREFIX "RQ3P16_K_L - 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)"; break;
+        case LLAMA_FTYPE_MOSTLY_RQ8:       name = LLAMA_FTYPE_PREFIX "RQ8 - 8.50 bpw Rotated Quant 8-bit (Q8_0 blocks in RQ4-H32/sign basis)"; break;
         case LLAMA_FTYPE_MOSTLY_RQ2_K_L:   name = LLAMA_FTYPE_PREFIX "RQ2_K_L - 2.50 bpw Rotated Quant 2-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQFP4:     name = LLAMA_FTYPE_PREFIX "RQFP4 - 5.00 bpw Rotated FP4 (uniform 16-level, per-32 FP16 scale/min, WHT)"; break;
         case LLAMA_FTYPE_MOSTLY_RQFP4_K_XL: name = LLAMA_FTYPE_PREFIX "RQFP4_K_XL - 5.93 bpw Rotated FP4 XL (Q6 MTP/tails, Q8 embd/output)"; break;
@@ -573,6 +574,21 @@ static void apply_rq_signs(const struct gguf_context * meta) {
     }
 }
 
+static void apply_rq_q8_rot(const struct gguf_context * meta) {
+    if (meta == nullptr) {
+        return;
+    }
+    bool enabled = false;
+    const int kid = gguf_find_key(meta, "rq.q8_rot");
+    if (kid >= 0) {
+        if (gguf_get_kv_type(meta, kid) != GGUF_TYPE_BOOL) {
+            throw std::runtime_error("apply_rq_q8_rot: rq.q8_rot must be a bool\n");
+        }
+        enabled = gguf_get_val_bool(meta, kid);
+    }
+    ggml_rq_set_q8_rot(enabled);
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -911,6 +927,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_RQ3P16:  ftype = LLAMA_FTYPE_MOSTLY_RQ3P16_K_L; break;
             case GGML_TYPE_RQ2:     ftype = LLAMA_FTYPE_MOSTLY_RQ2_K_L;   break;
             case GGML_TYPE_RQFP4:   ftype = LLAMA_FTYPE_MOSTLY_RQFP4;     break;
+            case GGML_TYPE_RQ8:     ftype = LLAMA_FTYPE_MOSTLY_RQ8;       break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -968,6 +985,7 @@ llama_model_loader::llama_model_loader(
     this->load_mtp = load_mtp;
 
     apply_rq_signs(metadata);
+    apply_rq_q8_rot(metadata);
 }
 
 std::string llama_model_loader::get_arch_name() const {

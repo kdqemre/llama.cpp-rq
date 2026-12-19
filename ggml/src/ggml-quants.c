@@ -598,6 +598,103 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+static inline float ggml_bf16_bits_to_f32(uint16_t w) {
+    const uint32_t u = (uint32_t) w << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline float ggml_e4m3fn_to_f32(uint8_t c) {
+    const int s = c >> 7;
+    const int e = (c >> 3) & 0x0F;
+    const int m = c & 0x07;
+    float v;
+    if (e == 0) {
+        v = (float) m * 0.001953125f; // m * 2^-9
+    } else if (e == 15) {
+        v = m == 7 ? NAN : (1.0f + (float) m * 0.125f) * 256.0f;
+    } else {
+        v = (1.0f + (float) m * 0.125f) * ldexpf(1.0f, e - 7);
+    }
+    return s ? -v : v;
+}
+
+static inline float ggml_e8m0_to_f32(uint8_t s) {
+    return s == 255 ? NAN : ldexpf(1.0f, (int) s - 127);
+}
+
+void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+    assert(k % qk == 0);
+    const int nb = k / qk;
+    for (int i = 0; i < nb; i++) {
+        const float d = ggml_e8m0_to_f32(x[i].s);
+        for (int j = 0; j < qk; ++j) {
+            y[i * qk + j] = ggml_e4m3fn_to_f32(x[i].qs[j]) * d;
+        }
+    }
+}
+
+static inline float ggml_mxint8_scale_to_f32(uint8_t s) {
+    // scale = (1 + m/16) * 2^(e - 19), e=0..15, m=0..15
+    const uint32_t e = (uint32_t) (s >> 4);
+    const uint32_t m = (uint32_t) (s & 0x0F);
+    const uint32_t u = ((e + (127u - 19u)) << 23) | (m << 19);
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+void dequantize_row_mxint8(const block_mxint8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXINT8;
+    assert(k % qk == 0);
+    const int nb = k / qk;
+    for (int i = 0; i < nb; i++) {
+        const float d = ggml_mxint8_scale_to_f32(x[i].s);
+        for (int j = 0; j < qk; ++j) {
+            y[i * qk + j] = (float) (int8_t) x[i].qs[j] * d;
+        }
+    }
+}
+
+static void dequantize_row_bf16_c12_impl(const void * vx, float * GGML_RESTRICT y, int64_t k, int bs, int block_bytes) {
+    const uint8_t * src = (const uint8_t *) vx;
+    assert(k % bs == 0);
+    const int nb = (int) (k / bs);
+    const int tail_off = bs + bs / 2;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t * blk = src + (size_t) b * block_bytes;
+        const uint16_t t0 = (uint16_t) blk[tail_off] | ((uint16_t) blk[tail_off + 1] << 8);
+        const int base = t0 & 0xFF;
+        const int count = t0 >> 8;
+        for (int i = 0; i < bs; ++i) {
+            const uint8_t low = blk[i];
+            const uint8_t packed = blk[bs + (i >> 3) * 4 + (i & 3)];
+            const uint8_t code = (i & 4) ? (packed >> 4) : (packed & 0x0F);
+            int hi = base + (code & 7);
+            for (int s = 0; s < count; ++s) {
+                const uint16_t e = (uint16_t) blk[tail_off + 2 + 2 * s] |
+                                  ((uint16_t) blk[tail_off + 3 + 2 * s] << 8);
+                if ((int) (e & 0x1FF) == i) {
+                    hi = e >> 9;
+                    break;
+                }
+            }
+            const uint16_t word = (uint16_t) low | ((uint16_t) hi << 8) | ((uint16_t) (code & 8) << 12);
+            y[b * bs + i] = ggml_bf16_bits_to_f32(word);
+        }
+    }
+}
+
+void dequantize_row_bf16_c12_g256(const block_bf16_c12_g256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_bf16_c12_impl(x, y, k, QK_BF16_C12_G256, 400);
+}
+
+void dequantize_row_bf16_c12_g320(const block_bf16_c12_g320 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_bf16_c12_impl(x, y, k, QK_BF16_C12_G320, 496);
+}
+
 void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_NVFP4;
     static const int qk_sub = QK_NVFP4_SUB;
@@ -5717,6 +5814,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_RQ3P16:
             { VALIDATE_ROW_DATA_DM_F16_IMPL(block_rq3p16, data, nb, d, dmin); } break;
+        case GGML_TYPE_RQ8:
+            { VALIDATE_ROW_DATA_D_F16_IMPL(block_q8_0, data, nb); } break;
         case GGML_TYPE_Q5_K:
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_q5_K, data, nb, d, dmin);
@@ -5994,6 +6093,47 @@ size_t quantize_rq4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, i
     return nrow * row_size;
 }
 
+// ---------------------------------------------------------------------------
+// TurboQuant RQ8: 8-bit uniform Q8_0 blocks stored in the RQ4-H32/sign basis.
+//
+// Stored blocks are byte-identical to block_q8_0 (2 B fp16 scale + 32 int8
+// codes): w_rot = H32 @ diag(signs) @ w.  quantize_row_rq8_ref rotates each
+// 32-value block before the standard Q8_0 fit.  dequantize_row_rq8 applies
+// the inverse RHT so generic GGML consumers see the original basis.  The
+// high-throughput CUDA/CPU matmul paths instead rotate the activation and
+// consume the stored Q8_0 codes directly (by orthogonality of RHT), while
+// GET_ROWS returns original-basis rows by inverse rotation.
+// ---------------------------------------------------------------------------
+void quantize_row_rq8_ref(const float * GGML_RESTRICT x, block_rq8 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_RQ8 == 0);
+    const int64_t nb = k / QK_RQ8;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        float tmp[QK_RQ8];
+        rq4_rht_forward(x + i*QK_RQ8, tmp);
+        quantize_row_q8_0_ref(tmp, (block_q8_0 *)(y + i), QK_RQ8);
+    }
+}
+
+void dequantize_row_rq8(const block_rq8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_RQ8 == 0);
+    const int64_t nb = k / QK_RQ8;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        float tmp[QK_RQ8];
+        dequantize_row_q8_0((const block_q8_0 *)(x + i), tmp, QK_RQ8);
+        rq4_rht_inverse(tmp, y + i*QK_RQ8);
+    }
+}
+
+size_t quantize_rq8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    assert(n_per_row % QK_RQ8 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_RQ8, n_per_row);
+    quantize_row_rq8_ref(src, dst, (int64_t) nrow * n_per_row);
+    return nrow * row_size;
+}
+
 // ===========================================================================
 //
 // TurboQuant RQ3: WHT rotation + 3-bit scale+min uniform fit (3.5 bpw)
@@ -6234,7 +6374,8 @@ static struct rq_signs_slot * rq_signs_slot_for(enum ggml_type type) {
         case GGML_TYPE_RQ2:   return &rq_signs_slots[0];
         case GGML_TYPE_RQ3:   return &rq_signs_slots[1];
         case GGML_TYPE_RQ4:
-        case GGML_TYPE_RQFP4: return &rq_signs_slots[2];
+        case GGML_TYPE_RQFP4:
+        case GGML_TYPE_RQ8:   return &rq_signs_slots[2];
         default:              return NULL;
     }
 }
@@ -6282,6 +6423,26 @@ bool ggml_rq_get_signs(enum ggml_type type, float out[32]) {
     memcpy(out, slot->effective, sizeof(slot->effective));
     ggml_critical_section_end();
     return true;
+}
+
+static volatile int g_rq_q8_rot = -1;
+
+void ggml_rq_set_q8_rot(bool enabled) {
+    g_rq_q8_rot = enabled ? 1 : 0;
+}
+
+bool ggml_rq_q8_rot_enabled(void) {
+    int v = g_rq_q8_rot;
+    if (v < 0) {
+        const char * env = getenv("GGML_CUDA_MX_ROT");
+        v = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        g_rq_q8_rot = v;
+    }
+    return v != 0;
+}
+
+bool ggml_rq_is_q8_rot_type(enum ggml_type type) {
+    return type == GGML_TYPE_RQ8 || (type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled());
 }
 
 bool ggml_rq_set_signs(enum ggml_type type, const char * pattern) {

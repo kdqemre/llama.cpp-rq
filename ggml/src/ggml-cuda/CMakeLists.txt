@@ -131,6 +131,14 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
+    if (NOT DEFINED CUTLASS_INCLUDE_DIR)
+        find_path(CUTLASS_INCLUDE_DIR NAMES cutlass/cutlass.h
+            HINTS "${CMAKE_SOURCE_DIR}/third_party/cutlass/include")
+    endif()
+    if (CUTLASS_INCLUDE_DIR)
+        target_include_directories(ggml-cuda PRIVATE "${CUTLASS_INCLUDE_DIR}")
+    endif()
+
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()
@@ -193,6 +201,9 @@ if (CUDAToolkit_FOUND)
     set(CUDA_CXX_FLAGS "")
 
     set(CUDA_FLAGS -use_fast_math -extended-lambda)
+
+    # Preserve MXFP8 E8M0 2^-127 subnormal scales and exact small E4M3 products.
+    set_source_files_properties(dense-compress.cu PROPERTIES COMPILE_OPTIONS "-ftz=false")
 
     if (GGML_CUDA_DEBUG)
         list(APPEND CUDA_FLAGS -lineinfo)

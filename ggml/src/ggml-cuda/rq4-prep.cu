@@ -56,10 +56,11 @@ void ggml_cuda_rq4_rotate_act(
 // (v50.19: the old FP32 `sa_out` sidecar (ORIGINAL pre-rotation sum) had no
 // consumers and is gone; the dots read the rotated sum from ds.y instead.)
 // ---------------------------------------------------------------------------
+template <bool NEED_SUM>
 static __global__ void rq4_prep_act_kernel(
         const float * __restrict__ x_ptr, block_q8_1 * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2, const uint32_t sign_mask) {
 
     ggml_cuda_pdl_lc();
     const float * GGML_CUDA_RESTRICT x = x_ptr;
@@ -88,8 +89,10 @@ static __global__ void rq4_prep_act_kernel(
 
     // Forward randomized Hadamard transform (32-point): signs + butterfly + 1/sqrt32.
     // Butterfly (lane & step) ? (other - val) : (other + val) matches the CPU
-    // rq4_rht_forward loop exactly (verified against ggml-quants.c).
-    float val = av * ggml_cuda_rq4_signs_dev[lane];
+    // rq4_rht_forward loop exactly (verified against ggml-quants.c).  All lanes
+    // consume the same uniform bitmask instead of divergent constant loads.
+    const uint32_t av_bits = __float_as_uint(av) ^ (((sign_mask >> lane) & 1u) ? 0u : 0x80000000u);
+    float val = __uint_as_float(av_bits);
 #pragma unroll
     for (int step = 1; step < 32; step <<= 1) {
         const float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
@@ -99,30 +102,74 @@ static __global__ void rq4_prep_act_kernel(
     val *= inv_sqrt32;
 
     // q8_1 quantize over the 32 rotated lanes (d = amax/127, q = round(val/d)).
-    float amax = warp_reduce_max<QK8_1>(fabsf(val));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(val))));
+#else
+    const float amax = warp_reduce_max<QK8_1>(fabsf(val));
+#endif
     const float d = amax / 127.0f;
     const int8_t q = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(val / d);
 
     y[ib].qs[lane] = q;
-    const float qsum = warp_reduce_sum<QK8_1>((float) q);   // min-term block sum
-    if (lane == 0) {
-        y[ib].ds = make_half2(d, qsum);   // ds.y = sum of the ROTATED q8 values
+    float qsum = 0.0f;
+    if constexpr (NEED_SUM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        qsum = (float) (int) __reduce_add_sync(0xFFFFFFFFu, (unsigned) (int) q);
+#else
+        qsum = warp_reduce_sum<QK8_1>((float) q);   // min-term block sum
+#endif
     }
+    if (lane == 0) {
+        y[ib].ds = make_half2(d, qsum);   // ds.y = sum of the ROTATED q8 values (0 for Q8R)
+    }
+}
+
+static uint32_t rq4_prep_act_sign_mask() {
+    static uint32_t mask = 0;
+    static bool inited = false;
+    if (!inited) {
+        float h[32];
+        ggml_rq_get_signs(GGML_TYPE_RQ4, h);
+        for (int i = 0; i < 32; ++i) {
+            if (h[i] >= 0.0f) {
+                mask |= (1u << i);
+            }
+        }
+        inited = true;
+    }
+    return mask;
+}
+
+template <bool NEED_SUM>
+static void rq4_prep_act_launch(
+        const float * x, block_q8_1 * vy,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    GGML_ASSERT(ne0 % QK8_1 == 0);
+    ggml_cuda_rq4_init_signs();
+    const uint32_t sign_mask = rq4_prep_act_sign_mask();
+    constexpr int prep_block_size = 256;
+    const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
+    const int64_t block_num_x = (ne0 + prep_block_size - 1) / prep_block_size;
+    const dim3 num_blocks(block_num_x, ne1, ne2 * ne3);
+    const dim3 block_size(prep_block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
+    ggml_cuda_kernel_launch(rq4_prep_act_kernel<NEED_SUM>, launch_params,
+                            x, vy, ne00, s01, s02, s03, ne0, (uint32_t) ne1, ne2_fastdiv, sign_mask);
 }
 
 void ggml_cuda_rq4_prep_act(
         const float * x, block_q8_1 * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    rq4_prep_act_launch<true>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+}
+
+void ggml_cuda_rq4_prep_act_q8(
+        const float * x, block_q8_1 * vy,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(ne0 % QK8_1 == 0);
     ggml_cuda_rq4_init_signs();
-
-    constexpr int prep_block_size = 256; // mult of 32 + divides MATRIX_ROW_PADDING
-    const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
-    const int64_t block_num_x = (ne0 + prep_block_size - 1) / prep_block_size;
-    const dim3 num_blocks(block_num_x, ne1, ne2 * ne3);
-    const dim3 block_size(prep_block_size, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(rq4_prep_act_kernel, launch_params,
-                            x, vy, ne00, s01, s02, s03, ne0, (uint32_t) ne1, ne2_fastdiv);
+    rq4_prep_act_launch<false>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
 }

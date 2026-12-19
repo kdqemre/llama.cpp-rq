@@ -265,7 +265,12 @@ extern "C" {
         GGML_TYPE_RQ2 = 49, // Rotated Quant 2-bit Large with WHT + scale+min (2.5 bpw)
         GGML_TYPE_RQFP4 = 50, // Rotated FP4: uniform 16-level with per-32 FP16 scale/min (WHT); 40 B / 64 = 5.0 bpw
         GGML_TYPE_RQ3P16 = 148, // H32 + per-16 affine 3-bit (6-bit sc/m): 124 B/256 = 3.875 bpw (offset from RQ3 to avoid collisions)
-        GGML_TYPE_COUNT   = 149, // must stay greater than every type id
+        GGML_TYPE_BF16_C12_G256 = 149, // lossless 12-bit coded BF16, 256-value blocks (400 B / 256 = 12.5 bpw)
+        GGML_TYPE_BF16_C12_G320 = 150, // lossless 12-bit coded BF16, 320-value blocks (496 B / 320 = 12.4 bpw)
+        GGML_TYPE_MXFP8 = 151, // OCP MXFP8: E4M3FN codes + E8M0 scale per 32 values (33 B / 32 = 8.25 bpw)
+        GGML_TYPE_MXINT8 = 152, // 8-bit microscaled codec: signed int8 codes + 8-bit E4M4-style scale per 32 values (33 B / 32 = 8.25 bpw)
+        GGML_TYPE_RQ8 = 153, // Rotated Quant 8-bit: Q8_0 blocks (34 B/32) stored in the RQ4-H32/sign rotated basis
+        GGML_TYPE_COUNT   = 154, // must stay greater than every type id
     };
 
     // [TAG_GGML_PREC]
@@ -2840,6 +2845,15 @@ extern "C" {
     // Resolution order: set (API or GGUF KV) > env RQ*_SIGNS > compiled literal.
     GGML_API bool ggml_rq_set_signs(enum ggml_type type, const char * pattern);
     GGML_API bool ggml_rq_get_signs(enum ggml_type type, float out[32]);
+
+    // Model-level rotated-Q8 profile: when enabled, Q8_0 linear weight tensors
+    // are stored in the RQ4-sign/H32 rotated basis and MUL_MAT rotates
+    // activations into the same basis. Controlled by GGUF KV "rq.q8_rot".
+    GGML_API void ggml_rq_set_q8_rot(bool enabled);
+    GGML_API bool ggml_rq_q8_rot_enabled(void);
+    // True for native RQ8 tensors (per-tensor metadata) and for legacy Q8R
+    // Q8_0 tensors enabled through the model-level rq.q8_rot flag.
+    GGML_API bool ggml_rq_is_q8_rot_type(enum ggml_type type);
 
     // calls ggml_quantize_init internally (i.e. can allocate memory)
     GGML_API size_t ggml_quantize_chunk(

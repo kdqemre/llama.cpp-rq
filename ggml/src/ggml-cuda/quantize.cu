@@ -543,7 +543,7 @@ template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
 static __global__ void quantize_mmq_q8_1(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used, const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs) {
+        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used, const bool rq4_rotate, const uint32_t sign_mask) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -583,22 +583,11 @@ static __global__ void quantize_mmq_q8_1(
         //   (offsets 1,2,4; condition position-bit = threadIdx.x bit 0/1/2). Then 1/sqrt(32).
         // The amax/sum/quantize below then run on the ROTATED values (d = amax of rotated;
         // sum = rotated sum, which is the correct q8_1 min term -- matches the old 2-pass path).
-        if (rq3_signs) {
-            v.x *= ggml_cuda_rq3_signs_dev[(i0+0) & 31];
-            v.y *= ggml_cuda_rq3_signs_dev[(i0+1) & 31];
-            v.z *= ggml_cuda_rq3_signs_dev[(i0+2) & 31];
-            v.w *= ggml_cuda_rq3_signs_dev[(i0+3) & 31];
-        } else if (rq2_signs) {
-            v.x *= ggml_cuda_rq2_signs_dev[(i0+0) & 31];
-            v.y *= ggml_cuda_rq2_signs_dev[(i0+1) & 31];
-            v.z *= ggml_cuda_rq2_signs_dev[(i0+2) & 31];
-            v.w *= ggml_cuda_rq2_signs_dev[(i0+3) & 31];
-        } else {
-            v.x *= ggml_cuda_rq4_signs_dev[(i0+0) & 31];
-            v.y *= ggml_cuda_rq4_signs_dev[(i0+1) & 31];
-            v.z *= ggml_cuda_rq4_signs_dev[(i0+2) & 31];
-            v.w *= ggml_cuda_rq4_signs_dev[(i0+3) & 31];
-        }
+        const int spos = (int) (i0 & 31);
+        v.x = __uint_as_float(__float_as_uint(v.x) ^ ((((sign_mask >> ((spos + 0) & 31)) & 1u) ? 0u : 0x80000000u)));
+        v.y = __uint_as_float(__float_as_uint(v.y) ^ ((((sign_mask >> ((spos + 1) & 31)) & 1u) ? 0u : 0x80000000u)));
+        v.z = __uint_as_float(__float_as_uint(v.z) ^ ((((sign_mask >> ((spos + 2) & 31)) & 1u) ? 0u : 0x80000000u)));
+        v.w = __uint_as_float(__float_as_uint(v.w) ^ ((((sign_mask >> ((spos + 3) & 31)) & 1u) ? 0u : 0x80000000u)));
         // s=1: pair slots 0<->1, 2<->3 (pos&1 -> slots 1,3 subtract)
         { float t = v.x; v.x = v.x + v.y; v.y = t - v.y;
           float u = v.z; v.z = v.z + v.w; v.w = u - v.w; }
@@ -729,12 +718,31 @@ void quantize_row_q8_1_cuda(
     });
 }
 
+static uint32_t quantize_rq_sign_mask(bool rq3_signs, bool rq2_signs) {
+    static uint32_t mask4 = 0, mask3 = 0, mask2 = 0;
+    static bool inited = false;
+    if (!inited) {
+        float h4[32], h3[32], h2[32];
+        ggml_rq_get_signs(GGML_TYPE_RQ4, h4);
+        ggml_rq_get_signs(GGML_TYPE_RQ3, h3);
+        ggml_rq_get_signs(GGML_TYPE_RQ2, h2);
+        for (int i = 0; i < 32; ++i) {
+            if (h4[i] >= 0.0f) mask4 |= (1u << i);
+            if (h3[i] >= 0.0f) mask3 |= (1u << i);
+            if (h2[i] >= 0.0f) mask2 |= (1u << i);
+        }
+        inited = true;
+    }
+    return rq3_signs ? mask3 : (rq2_signs ? mask2 : mask4);
+}
+
 template <typename src_t>
 static void quantize_mmq_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const int ne2, const int n_expert_used,
         const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const dim3 num_blocks, const dim3 block_size, cudaStream_t stream) {
+    const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs) : 0u;
     if (rq4_rotate) {
         if (rq3_signs) ggml_cuda_rq3_init_signs();
         else if (rq2_signs) ggml_cuda_rq2_init_signs();
@@ -743,15 +751,15 @@ static void quantize_mmq_q8_1_cuda(
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, rq4_rotate, rq3_signs, rq2_signs);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, rq4_rotate, sign_mask);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, rq4_rotate, rq3_signs, rq2_signs);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, rq4_rotate, sign_mask);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D2S6, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, rq4_rotate, rq3_signs, rq2_signs);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, rq4_rotate, sign_mask);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -1247,6 +1255,7 @@ static void quantize_scatter_mmq_q8_1_cuda(
         const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+    const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs) : 0u;
     if (rq4_rotate) {
         if (rq3_signs) ggml_cuda_rq3_init_signs();
         else if (rq2_signs) ggml_cuda_rq2_init_signs();
@@ -1259,15 +1268,15 @@ static void quantize_scatter_mmq_q8_1_cuda(
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, rq4_rotate, rq3_signs, rq2_signs);
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, rq4_rotate, sign_mask);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, rq4_rotate, rq3_signs, rq2_signs);
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, rq4_rotate, sign_mask);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D2S6, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, rq4_rotate, rq3_signs, rq2_signs);
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, rq4_rotate, sign_mask);
             break;
         default:
             GGML_ABORT("fatal error");

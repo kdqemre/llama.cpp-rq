@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "dense-compress.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -1964,6 +1965,57 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // Dense MXFP8 gate/up/GLU fusion: compute both matmuls and GLU in one kernel.
+    if (i + 2 < cgraph->n_nodes) {
+        ggml_tensor * n0 = cgraph->nodes[i];
+        ggml_tensor * n1 = cgraph->nodes[i + 1];
+        ggml_tensor * n2 = cgraph->nodes[i + 2];
+        if (n0->op == GGML_OP_MUL_MAT && n1->op == GGML_OP_MUL_MAT && n2->op == GGML_OP_GLU &&
+            n0->src[0] != nullptr && n1->src[0] != nullptr &&
+            n0->src[0]->type == GGML_TYPE_MXFP8 && n1->src[0]->type == GGML_TYPE_MXFP8) {
+            const ggml_tensor * gate_node = n2->src[0];
+            const ggml_tensor * up_node   = n2->src[1];
+            const bool pair_ok = gate_node != nullptr && up_node != nullptr && gate_node != up_node &&
+                ((gate_node == n0 && up_node == n1) || (gate_node == n1 && up_node == n0));
+            std::initializer_list<enum ggml_op> ops = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+            if (pair_ok && ggml_can_fuse_subgraph(cgraph, i, ops, { i + 2 })) {
+                int out_nodes[] = { i + 2 };
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1) &&
+                    ggml_cuda_mul_mat_mxfp8_gate_up_glu(*cuda_ctx, up_node, gate_node, n2)) {
+                    return 2;
+                }
+                return 0;
+            }
+        }
+    }
+    // Dense MXFP8 matmul + residual ADD fusion (decode).
+    if (i + 1 < cgraph->n_nodes) {
+        ggml_tensor * n0 = cgraph->nodes[i];
+        ggml_tensor * n1 = cgraph->nodes[i + 1];
+        if (n0->op == GGML_OP_MUL_MAT && n1->op == GGML_OP_ADD &&
+            n0->src[0] != nullptr && n0->src[0]->type == GGML_TYPE_MXFP8 &&
+            ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+            const ggml_tensor * residual = nullptr;
+            if (n1->src[0] == n0) residual = n1->src[1];
+            else if (n1->src[1] == n0) residual = n1->src[0];
+            int out_nodes[] = { i + 1 };
+            if (residual != nullptr && ggml_are_same_shape(n1->src[0], n1->src[1]) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1) &&
+                ggml_cuda_mul_mat_mxfp8_add(*cuda_ctx, n0, residual, n1)) {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    const ggml_tensor * node_i = cgraph->nodes[i];
+    if (node_i != nullptr && (node_i->op == GGML_OP_MUL_MAT || node_i->op == GGML_OP_MUL_MAT_ID) &&
+        node_i->src[0] != nullptr &&
+        (node_i->src[0]->type == GGML_TYPE_BF16_C12_G256 ||
+         node_i->src[0]->type == GGML_TYPE_BF16_C12_G320 ||
+         node_i->src[0]->type == GGML_TYPE_MXFP8 ||
+         node_i->src[0]->type == GGML_TYPE_MXINT8)) {
+        return 0;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

@@ -51,6 +51,37 @@ void quantize_row_q8_0_generic(const float * GGML_RESTRICT x, void * GGML_RESTRI
     quantize_row_q8_0_ref(x, y, k);
 }
 
+void quantize_row_q8_0_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK8_0;
+    GGML_ASSERT(k % qk == 0);
+    float signs[32];
+    if (!ggml_rq_get_signs(GGML_TYPE_RQ4, signs)) {
+        memset(signs, 0, sizeof(signs));
+    }
+    float tmp[qk];
+    const int64_t nb = k / qk;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        for (int i = 0; i < qk; ++i) {
+            tmp[i] = x[ib*qk + i] * signs[i];
+        }
+        for (int step = 1; step < qk; step <<= 1) {
+            for (int i = 0; i < qk; i += step << 1) {
+                for (int j = i; j < i + step; ++j) {
+                    const float a = tmp[j];
+                    const float b = tmp[j + step];
+                    tmp[j] = a + b;
+                    tmp[j + step] = a - b;
+                }
+            }
+        }
+        const float inv_sqrt32 = 0.1767766952966369f;
+        for (int i = 0; i < qk; ++i) {
+            tmp[i] *= inv_sqrt32;
+        }
+        quantize_row_q8_0(tmp, (char *) y + ib * sizeof(block_q8_0), qk);
+    }
+}
+
 void quantize_row_q8_1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q8_1_ref(x, y, k);
 }
@@ -397,6 +428,74 @@ void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs,
 #endif
     for (; pos < n; ++pos) {
         sumf += ggml_table_f32_f8_e4m3[x[pos].bits] * y[pos];
+    }
+    *s = sumf;
+}
+
+static void ggml_vec_dot_c12_f32_generic(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx,
+        const float * GGML_RESTRICT vy, int bs, int type) {
+    assert(n % bs == 0);
+    const int nb = n / bs;
+    const uint8_t * x = (const uint8_t *) vx;
+    float sumf = 0.0f;
+    float tmp[QK_BF16_C12_G320];
+    for (int i = 0; i < nb; ++i) {
+        const int block_bytes = type == QK_BF16_C12_G256 ? 400 : 496;
+        const void * blk = x + (size_t) i * block_bytes;
+        if (type == QK_BF16_C12_G256) {
+            dequantize_row_bf16_c12_g256((const block_bf16_c12_g256 *) blk, tmp, bs);
+        } else {
+            dequantize_row_bf16_c12_g320((const block_bf16_c12_g320 *) blk, tmp, bs);
+        }
+        for (int j = 0; j < bs; ++j) {
+            sumf += tmp[j] * vy[i * bs + j];
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_bf16_c12_g256_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(bx); UNUSED(by); UNUSED(bs);
+    ggml_vec_dot_c12_f32_generic(n, s, vx, (const float *) vy, QK_BF16_C12_G256, QK_BF16_C12_G256);
+}
+
+void ggml_vec_dot_bf16_c12_g320_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(bx); UNUSED(by); UNUSED(bs);
+    ggml_vec_dot_c12_f32_generic(n, s, vx, (const float *) vy, QK_BF16_C12_G320, QK_BF16_C12_G320);
+}
+
+void ggml_vec_dot_mxfp8_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_mxfp8 * x = (const block_mxfp8 *) vx;
+    const float * y = (const float *) vy;
+    const int nb = n / QK_MXFP8;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        float tmp[QK_MXFP8];
+        dequantize_row_mxfp8(&x[i], tmp, QK_MXFP8);
+        for (int j = 0; j < QK_MXFP8; ++j) {
+            sumf += tmp[j] * y[i * QK_MXFP8 + j];
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_mxint8_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_mxint8 * x = (const block_mxint8 *) vx;
+    const float * y = (const float *) vy;
+    const int nb = n / QK_MXINT8;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        float tmp[QK_MXINT8];
+        dequantize_row_mxint8(&x[i], tmp, QK_MXINT8);
+        for (int j = 0; j < QK_MXINT8; ++j) {
+            sumf += tmp[j] * y[i * QK_MXINT8 + j];
+        }
     }
     *s = sumf;
 }

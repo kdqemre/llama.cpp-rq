@@ -28,6 +28,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
+#include "ggml-cuda/mxfp8_f16_gemm.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -73,6 +74,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/dense-compress.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -1022,10 +1024,48 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct ggml_cuda_mxfp8_f16_cache_entry {
+    __half * ptr = nullptr;
+    size_t n = 0;
+    int device = -1;
+    cudaStream_t fill_stream = nullptr;
+    cudaEvent_t ready = nullptr;
+    bool bf16 = false;
+};
+#endif
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    std::mutex mxfp8_f16_cache_mutex;
+    std::unordered_map<const void *, ggml_cuda_mxfp8_f16_cache_entry> mxfp8_f16_cache;
+
+    void clear_mxfp8_f16_cache() {
+        std::vector<ggml_cuda_mxfp8_f16_cache_entry> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mxfp8_f16_cache_mutex);
+            to_free.reserve(mxfp8_f16_cache.size());
+            for (auto & kv : mxfp8_f16_cache) {
+                to_free.push_back(kv.second);
+            }
+            mxfp8_f16_cache.clear();
+        }
+        if (device >= 0) {
+            (void) cudaSetDevice(device);
+        }
+        for (const auto & e : to_free) {
+            if (e.ready != nullptr) {
+                (void) cudaEventDestroy(e.ready);
+            }
+            if (e.ptr != nullptr) {
+                (void) cudaFree(e.ptr);
+            }
+        }
+    }
+#endif
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1033,7 +1073,14 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        invalidate_mxfp8_f16_cache();
         CUDA_CHECK(cudaFree(dev_ptr));
+    }
+
+    void invalidate_mxfp8_f16_cache() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        clear_mxfp8_f16_cache();
+#endif
     }
 };
 
@@ -1050,6 +1097,255 @@ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     return ctx->dev_ptr;
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_mx_bf16_mode(const ggml_tensor * src0 = nullptr) {
+    const char * e = std::getenv("GGML_CUDA_MX_BF16");
+    if (e != nullptr && e[0] != '\0') {
+        if (strcmp(e, "0") == 0) {
+            return false;
+        }
+        if (strcmp(e, "1") == 0 || strcmp(e, "all") == 0) {
+            return true;
+        }
+        if (strcmp(e, "auto") != 0) {
+            if (src0 == nullptr || src0->name == nullptr) {
+                return false;
+            }
+            const char * p = e;
+            while (*p != '\0') {
+                while (*p == ',' || *p == ' ') {
+                    ++p;
+                }
+                const char * q = p;
+                while (*q != '\0' && *q != ',' && *q != ' ') {
+                    ++q;
+                }
+                if (q > p) {
+                    const std::string token(p, q);
+                    if (strstr(src0->name, token.c_str()) != nullptr) {
+                        return true;
+                    }
+                }
+                p = q;
+            }
+            return false;
+        }
+    }
+    // Value projections feed the attention softmax-weighted sum directly and
+    // are tiny GEMMs, so keep them on the BF16-input/FP32-accumulate native
+    // path for one-step-higher numerical fidelity at negligible cost.  All
+    // larger projections use the faster promoted FP16 path.
+    return src0 != nullptr && src0->name != nullptr && strstr(src0->name, "attn_v") != nullptr;
+}
+
+static bool ggml_cuda_q8r_f16_enabled() {
+    static const int mode = []() {
+        const char * e = std::getenv("GGML_CUDA_Q8R_F16");
+        return e == nullptr ? 1 : (std::atoi(e) != 0 ? 1 : 0);
+    }();
+    return mode != 0;
+}
+
+// Default policy: use the FP16-shadow/CUTLASS path for small rotated-Q8
+// matrices (K <= 3584 and N <= 6144), but keep matrices that are large in both
+// dimensions (K >= 2048 and N >= 2048) or narrow in N at large K (K > 1024,
+// N < 1024) on the native int8 MMQ path.  This is the calibrated shape
+// dispatch: small/medium hidden projections gain from the shadow path, while
+// large or skinny-large matrices are faster and more accurate on int8 MMQ.
+// Env overrides are retained for shape-adaptive calibration experiments;
+// 0 disables a bound.
+static bool ggml_cuda_q8r_f16_shape_ok(int64_t K, int64_t N) {
+    static const int max_k = []() {
+        const char * e = std::getenv("GGML_CUDA_Q8R_F16_MAX_K");
+        return e != nullptr ? std::atoi(e) : 3584;
+    }();
+    static const int max_n = []() {
+        const char * e = std::getenv("GGML_CUDA_Q8R_F16_MAX_N");
+        return e != nullptr ? std::atoi(e) : 6144;
+    }();
+    static const int min_k = []() {
+        const char * e = std::getenv("GGML_CUDA_Q8R_F16_MIN_K");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
+    static const int min_n = []() {
+        const char * e = std::getenv("GGML_CUDA_Q8R_F16_MIN_N");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
+    static const int large_both = []() {
+        const char * e = std::getenv("GGML_CUDA_Q8R_F16_LARGE_BOTH");
+        return e != nullptr ? std::atoi(e) : 2048;
+    }();
+    if (min_k > 0 && K < min_k) return false;
+    if (max_k > 0 && K > max_k) return false;
+    if (min_n > 0 && N < min_n) return false;
+    if (max_n > 0 && N > max_n) return false;
+    if (K > 1024 && N < 1024) return false;
+    if (large_both > 0 && K >= large_both && N >= large_both) return false;
+    return true;
+}
+
+static bool ggml_cuda_mxfp8_f16_eligible(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool mxfp8_f16_path = []() {
+        const char * e = std::getenv("GGML_CUDA_MXFP8_F16");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    static const int mxfp8_f16_kmax = []() {
+        const char * e = std::getenv("GGML_CUDA_MXFP8_F16_KMAX");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
+    if (src0 == nullptr || src1 == nullptr || dst == nullptr) {
+        return false;
+    }
+    const bool q8r = ggml_rq_is_q8_rot_type(src0->type);
+    const bool dense_compressed = src0->type == GGML_TYPE_MXFP8 || src0->type == GGML_TYPE_MXINT8;
+    if (!q8r && !dense_compressed) {
+        return false;
+    }
+    if (dense_compressed && !mxfp8_f16_path) {
+        return false;
+    }
+    if (q8r && !ggml_cuda_q8r_f16_enabled()) {
+        return false;
+    }
+    if (src0->buffer == nullptr || !ggml_backend_buffer_is_cuda(src0->buffer)) {
+        return false;
+    }
+    if (q8r) {
+        if (!ggml_is_contiguous(src0) || (src0->ne[0] % 32) != 0 ||
+            !ggml_cuda_q8r_f16_shape_ok(src0->ne[0], src0->ne[1])) {
+            return false;
+        }
+    }
+    const enum ggml_prec prec_acc = ggml_prec_get_acc(dst);
+    const enum ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
+    const int f16_cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t min_n = q8r ? 16 : 128;
+    return src1->ne[1] > 1 && src0->ne[1] >= min_n && (src0->ne[1] % 4) == 0 &&
+           (!dense_compressed || mxfp8_f16_kmax <= 0 || src0->ne[0] <= mxfp8_f16_kmax) &&
+           ggml_cuda_mxfp8_f16_available() &&
+           (prec_acc == GGML_PREC_UNDEFINED || prec_acc == GGML_PREC_F16) &&
+           (prec_src1 == GGML_PREC_UNDEFINED || prec_src1 == GGML_PREC_F16) &&
+           GGML_CUDA_CC_IS_NVIDIA(f16_cc) && f16_cc >= GGML_CUDA_CC_AMPERE &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 &&
+           src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+           ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+           (src0->ne[0] % 16) == 0;
+}
+
+// Returns the buffer-owned FP16 shadow of src0.  The entry is created lazily
+// outside CUDA graph capture; misses during capture return null and force the
+// exact BF16 fallback instead of mutating state while capture is active.
+static __half * ggml_cuda_mxfp8_f16_get_cached(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, bool * newly_filled = nullptr) {
+    if (newly_filled != nullptr) {
+        *newly_filled = false;
+    }
+    if (src0->buffer == nullptr || !ggml_backend_buffer_is_cuda(src0->buffer)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * buf = (ggml_backend_cuda_buffer_context *) src0->buffer->context;
+    const size_t n_elem = (size_t) ggml_nelements(src0);
+    const bool q8r = ggml_rq_is_q8_rot_type(src0->type);
+    const bool want_bf16 = !q8r && ggml_cuda_mx_bf16_mode(src0);
+    std::lock_guard<std::mutex> lock(buf->mxfp8_f16_cache_mutex);
+    auto it = buf->mxfp8_f16_cache.find(src0->data);
+    if (it != buf->mxfp8_f16_cache.end()) {
+        if (it->second.n != n_elem || it->second.bf16 != want_bf16) {
+            return nullptr;
+        }
+        if (it->second.fill_stream == ctx.stream()) {
+            return it->second.ptr;
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone && it->second.ready != nullptr) {
+            if (cudaStreamWaitEvent(ctx.stream(), it->second.ready, 0) == cudaSuccess) {
+                return it->second.ptr;
+            }
+            (void) cudaGetLastError();
+        }
+        return nullptr;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx.stream(), &cap_status) != cudaSuccess ||
+        cap_status != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    const size_t need = n_elem * sizeof(__half);
+    constexpr size_t reserve_bytes = 256ull * 1024 * 1024;
+    if (free_bytes < need + reserve_bytes) {
+        return nullptr;
+    }
+    __half * ptr = nullptr;
+    if (cudaMalloc(&ptr, need) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (want_bf16) {
+        ggml_cuda_dequantize_dense_compressed(ctx, src0, ptr);
+    } else {
+        ggml_cuda_dequantize_dense_compressed_f16(ctx, src0, ptr, ctx.stream());
+    }
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ev = nullptr;
+    } else if (cudaEventRecord(ev, ctx.stream()) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaEventDestroy(ev);
+        ev = nullptr;
+    }
+    ggml_cuda_mxfp8_f16_cache_entry entry;
+    entry.ptr = ptr;
+    entry.n = n_elem;
+    entry.device = ctx.device;
+    entry.fill_stream = ctx.stream();
+    entry.ready = ev;
+    entry.bf16 = want_bf16;
+    buf->mxfp8_f16_cache.emplace(src0->data, entry);
+    if (newly_filled != nullptr) {
+        *newly_filled = true;
+    }
+    return ptr;
+}
+
+// Populate all eligible FP16 shadows before CUDA graph capture.  This makes
+// graph replay deterministic (never captures a one-time fallback kernel) and
+// synchronizes the one-time dequantization before any captured node runs.
+static void ggml_cuda_mxfp8_f16_prepare_graph(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+    bool filled_any = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node == nullptr || node->op != GGML_OP_MUL_MAT ||
+            node->src[0] == nullptr || node->src[1] == nullptr) {
+            continue;
+        }
+        if (!ggml_cuda_mxfp8_f16_eligible(ctx, node->src[0], node->src[1], node)) {
+            continue;
+        }
+        bool newly_filled = false;
+        if (ggml_cuda_mxfp8_f16_get_cached(ctx, node->src[0], &newly_filled) != nullptr && newly_filled) {
+            filled_any = true;
+        }
+    }
+    if (filled_any) {
+        // The dequantization must finish before capture begins because the
+        // captured kernel reads this buffer without a wait node.
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    }
+}
+#endif
 
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1076,6 +1372,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ctx->invalidate_mxfp8_f16_cache();
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1084,6 +1381,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ctx->invalidate_mxfp8_f16_cache();
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1101,6 +1399,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ctx->invalidate_mxfp8_f16_cache();
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1120,6 +1419,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    ctx->invalidate_mxfp8_f16_cache();
     ggml_cuda_set_device(ctx->device);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -1241,8 +1541,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ctx->invalidate_mxfp8_f16_cache();
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1316,7 +1617,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
 
     // [TAG_ALLOC_SIZE_EXPAND]
     if (ggml_is_quantized(tensor->type)) {
-        if (ne0 % MATRIX_ROW_PADDING != 0) {
+        const int64_t blck = ggml_blck_size(tensor->type);
+        if (ne0 % MATRIX_ROW_PADDING != 0 && blck > 0 && (MATRIX_ROW_PADDING % blck) == 0) {
             GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor));
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
@@ -2215,6 +2517,90 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Q8R hybrid dispatch: the same rotated-Q8 weights run either on the
+    // promoted FP16-shadow CUTLASS path (small prefill matrices) or on the
+    // native int8 MMQ/MMVQ path (large matrices and all M == 1 decode).
+    if (ggml_rq_is_q8_rot_type(src0->type) &&
+        ggml_cuda_mxfp8_f16_eligible(ctx, src0, src1, dst)) {
+        void * shadow = (void *) ggml_cuda_mxfp8_f16_get_cached(ctx, src0);
+        if (shadow != nullptr) {
+            const auto to_fp16 = ggml_get_to_fp16_cuda(src1->type);
+            if (to_fp16 != nullptr) {
+                ggml_cuda_pool_alloc<__half> act_f16(ctx.pool(), ggml_nelements(src1));
+                to_fp16(src1->data, act_f16.get(), ggml_nelements(src1), ctx.stream());
+                if (ggml_cuda_mxfp8_f16_gemm(ctx, act_f16.get(), shadow, dst->data,
+                                             src1->ne[1], src0->ne[1], src0->ne[0])) {
+                    return false;
+                }
+            }
+        }
+    }
+#endif
+
+    if (src0->type == GGML_TYPE_BF16_C12_G256 ||
+        src0->type == GGML_TYPE_BF16_C12_G320 ||
+        src0->type == GGML_TYPE_MXFP8 ||
+        src0->type == GGML_TYPE_MXINT8) {
+        GGML_ASSERT(ggml_is_contiguous(src0));
+        if (ggml_cuda_mul_mat_vec_dense_compressed(ctx, src0, src1, dst)) {
+            return false;
+        }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (ggml_cuda_mxfp8_f16_eligible(ctx, src0, src1, dst)) {
+            void * shadow = (void *) ggml_cuda_mxfp8_f16_get_cached(ctx, src0);
+            if (shadow != nullptr) {
+                if (ggml_cuda_mx_bf16_mode(src0)) {
+                    if (src1->type == GGML_TYPE_BF16) {
+                        if (ggml_cuda_mxbf16_gemm(ctx, src1->data, shadow, dst->data,
+                                                   src1->ne[1], src0->ne[1], src0->ne[0])) {
+                            return false;
+                        }
+                    } else if (src1->type == GGML_TYPE_F32) {
+                        const auto to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+                        if (to_bf16 != nullptr) {
+                            ggml_cuda_pool_alloc<nv_bfloat16> act_bf16(ctx.pool(), ggml_nelements(src1));
+                            to_bf16(src1->data, act_bf16.get(), ggml_nelements(src1), ctx.stream());
+                            if (ggml_cuda_mxbf16_gemm(ctx, act_bf16.get(), shadow, dst->data,
+                                                       src1->ne[1], src0->ne[1], src0->ne[0])) {
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    __half * f16_data = (__half *) shadow;
+                    ggml_cuda_pool_alloc<__half> act_f16(ctx.pool(), ggml_nelements(src1));
+                    bool converted = false;
+                    if (src1->type == GGML_TYPE_F32) {
+                        ggml_cuda_convert_f32_to_f16_bf16rounded(src1->data, act_f16.get(), ggml_nelements(src1), ctx.stream());
+                        converted = true;
+                    } else {
+                        const auto to_fp16 = ggml_get_to_fp16_cuda(src1->type);
+                        if (to_fp16 != nullptr) {
+                            to_fp16(src1->data, act_f16.get(), ggml_nelements(src1), ctx.stream());
+                            converted = true;
+                        }
+                    }
+                    if (converted && ggml_cuda_mxfp8_f16_gemm(ctx, act_f16.get(), f16_data, dst->data,
+                                                                src1->ne[1], src0->ne[1], src0->ne[0])) {
+                        return false;
+                    }
+                }
+            }
+        }
+#endif
+        ggml_cuda_pool_alloc<uint16_t> tmp_alloc(ctx.pool(), ggml_nelements(src0));
+        ggml_cuda_dequantize_dense_compressed(ctx, src0, tmp_alloc.get());
+        ggml_tensor src0_tmp = *src0;
+        src0_tmp.type = GGML_TYPE_BF16;
+        src0_tmp.data = tmp_alloc.get();
+        src0_tmp.nb[0] = sizeof(uint16_t);
+        src0_tmp.nb[1] = src0_tmp.nb[0] * src0->ne[0];
+        src0_tmp.nb[2] = src0_tmp.nb[1] * src0->ne[1];
+        src0_tmp.nb[3] = src0_tmp.nb[2] * src0->ne[2];
+        return ggml_cuda_mul_mat(ctx, &src0_tmp, src1, dst);
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
@@ -3578,6 +3964,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // Allocate/populate FP16 MXFP8 shadows before capture so the captured
+        // graph never contains a one-time fallback path or a cache mutation.
+        ggml_cuda_mxfp8_f16_prepare_graph(*cuda_ctx, cgraph);
+#endif
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -4249,6 +4640,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
                     return false;
                 }
+                if (a->type == GGML_TYPE_BF16_C12_G256 ||
+                    a->type == GGML_TYPE_BF16_C12_G320 ||
+                    a->type == GGML_TYPE_MXFP8 ||
+                    a->type == GGML_TYPE_MXINT8) {
+                    if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                    if (b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_BF16) {
+                        return false;
+                    }
+                    return ggml_is_contiguous(a);
+                }
 #ifdef GGML_USE_MUSA
                 const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
                 if (b->ne[2]*b->ne[3] > 1 && !ggml_is_transposed(a) && !ggml_is_transposed(b)) {
@@ -4272,6 +4675,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_RQ8:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_NVFP4:
                     case GGML_TYPE_F8_E4M3:
@@ -4317,6 +4721,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_RQ8:
                     case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
@@ -4336,6 +4741,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_RQ2:
                     case GGML_TYPE_RQ3P16:
                         return true;
+                    case GGML_TYPE_MXFP8:
+                    case GGML_TYPE_MXINT8:
+                        return op->src[0]->ne[0] % QK_K == 0;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_RQFP4:

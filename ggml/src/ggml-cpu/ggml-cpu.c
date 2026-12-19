@@ -282,6 +282,16 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
 #endif
     },
+    [GGML_TYPE_RQ8] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_q8_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+#if defined (__ARM_FEATURE_MATMUL_INT8)
+        .nrows                    = 2,
+#else
+        .nrows                    = 1,
+#endif
+    },
     [GGML_TYPE_Q8_1] = {
         .from_float               = quantize_row_q8_1,
         .vec_dot_type             = GGML_TYPE_Q8_1,
@@ -302,6 +312,30 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F8_E4M3] = {
         .from_float               = quantize_row_f8_e4m3,
         .vec_dot                  = ggml_vec_dot_f8_e4m3_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_BF16_C12_G256] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_bf16_c12_g256_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_BF16_C12_G320] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_bf16_c12_g320_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_MXFP8] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_mxfp8_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_MXINT8] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_mxint8_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1313,13 +1347,12 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 }
 
 // converts n BF16 values (whole blocks of vec_dot_type) to vec_dot_type: widened directly to F32, otherwise via F32 in chunks
-static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64_t n, enum ggml_type vec_dot_type) {
+static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64_t n, enum ggml_type vec_dot_type, ggml_from_float_t from_float) {
     if (vec_dot_type == GGML_TYPE_F32) {
         ggml_cpu_bf16_to_fp32(x, (float *) y, n);
         return;
     }
 
-    ggml_from_float_t const from_float = type_traits_cpu[vec_dot_type].from_float;
     const int64_t bs = ggml_blck_size(vec_dot_type);
 
     float tmp[1024];
@@ -1389,6 +1422,9 @@ void ggml_compute_forward_mul_mat(
 
     enum ggml_type    const vec_dot_type     = type_traits_cpu[src0->type].vec_dot_type;
     ggml_from_float_t const from_float       = type_traits_cpu[vec_dot_type].from_float;
+    ggml_from_float_t const from_float_eff   =
+        (ggml_rq_is_q8_rot_type(src0->type) && vec_dot_type == GGML_TYPE_Q8_0)
+            ? quantize_row_q8_0_rot : from_float;
     int64_t           const vec_dot_num_rows = type_traits_cpu[src0->type].nrows;
 
     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
@@ -1480,9 +1516,9 @@ UseGgmlGemm1:;
                     if (src1->type == GGML_TYPE_F16) {
                         ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
                     } else if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10_block_size, vec_dot_type);
+                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10_block_size, vec_dot_type, from_float_eff);
                     } else {
-                        from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                        from_float_eff((const float *) src1_row, wdata_row, ne10_block_size);
                     }
                 }
             }
@@ -1734,6 +1770,9 @@ static void ggml_compute_forward_mul_mat_id(
 
     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
+    ggml_from_float_t const from_float_eff =
+        (ggml_rq_is_q8_rot_type(type) && vec_dot_type == GGML_TYPE_Q8_0)
+            ? quantize_row_q8_0_rot : from_float;
 
     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
     //       the code needs to be refactored to enable this (src1 is currently converted based on vec_dot_type alone)
@@ -1804,9 +1843,9 @@ static void ggml_compute_forward_mul_mat_id(
                     const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
                     void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
                     if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
+                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type, from_float_eff);
                     } else {
-                        from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+                        from_float_eff((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
                     }
                 }
             }

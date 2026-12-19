@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 
 // ggml_compute_forward_dup
 
@@ -5399,6 +5400,11 @@ static void ggml_compute_forward_get_rows_q(
 
     const ggml_type type = src0->type;
     ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    const bool q8_rot = (type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled());
+    float q8_rot_signs[32];
+    if (q8_rot) {
+        ggml_rq_get_signs(GGML_TYPE_RQ4, q8_rot_signs);
+    }
 
     assert(ne0  == nc);
     assert(ne02 == ne11);
@@ -5423,9 +5429,28 @@ static void ggml_compute_forward_get_rows_q(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
+        float * dst_row = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
         dequantize_row_q(
                 (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
+                     dst_row, nc);
+        if (q8_rot && type == GGML_TYPE_Q8_0) {
+            for (int64_t ib = 0; ib < nc; ib += 32) {
+                for (int step = 1; step < 32; step <<= 1) {
+                    for (int i = 0; i < 32; i += 2*step) {
+                        for (int j = 0; j < step; ++j) {
+                            const float a = dst_row[ib + i + j];
+                            const float b = dst_row[ib + i + j + step];
+                            dst_row[ib + i + j] = a + b;
+                            dst_row[ib + i + j + step] = a - b;
+                        }
+                    }
+                }
+                constexpr float inv_sqrt32 = 0.1767766952966369f;
+                for (int i = 0; i < 32; ++i) {
+                    dst_row[ib + i] *= q8_rot_signs[i] * inv_sqrt32;
+                }
+            }
+        }
     }
 }
 
@@ -5568,6 +5593,8 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q8_1:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_MXFP8:
+        case GGML_TYPE_MXINT8:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_RQFP4:
@@ -5578,6 +5605,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_RQ3:
         case GGML_TYPE_RQ2:
         case GGML_TYPE_RQ3P16:
+        case GGML_TYPE_RQ8:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:

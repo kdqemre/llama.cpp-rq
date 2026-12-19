@@ -189,7 +189,16 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-    if (ggml_cuda_is_rq_type(src0->type)) {
+    const bool legacy_q8_rot = src0->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled();
+    const bool rq8_rot        = src0->type == GGML_TYPE_RQ8;
+    const bool q8_rot         = rq8_rot || legacy_q8_rot;
+    ggml_tensor src0_eff;
+    if (rq8_rot) {
+        src0_eff = *src0;
+        src0_eff.type = GGML_TYPE_Q8_0;
+        src0 = &src0_eff;
+    }
+    if (ggml_cuda_is_rq_type(src0->type) || q8_rot) {
         fusion = nullptr;
     }
 
@@ -304,7 +313,7 @@ void ggml_cuda_mul_mat_q(
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
-            const bool rq4 = (src0->type == GGML_TYPE_RQ4);
+            const bool rq4 = (src0->type == GGML_TYPE_RQ4) || q8_rot;
             const bool rq3 = (src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16);
             const bool rq2 = (src0->type == GGML_TYPE_RQ2);
             const bool rqnv = (src0->type == GGML_TYPE_RQFP4); // rotated FP4: same rq4 WHT
@@ -383,7 +392,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
 
-        const bool rq4 = (src0->type == GGML_TYPE_RQ4);  // RQ4 WHT fused into the q8_1 quantizer (rq4_rotate)
+        const bool rq4 = (src0->type == GGML_TYPE_RQ4) || q8_rot;  // RQ4/Q8 WHT fused into the q8_1 quantizer (rq4_rotate)
         const bool rq3 = (src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16);  // RQ3 WHT fused into the q8_1 quantizer (rq3_signs)
         const bool rq2 = (src0->type == GGML_TYPE_RQ2);  // RQ2 WHT fused into the q8_1 quantizer (rq2_signs)
         const bool rqnv = (src0->type == GGML_TYPE_RQFP4); // RQFP4 uses the rq4 sign pattern
@@ -440,6 +449,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_RQ8:
 // -------------------------------------------------
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:

@@ -7659,6 +7659,7 @@ class GGMLQuantizationType(IntEnum):
     RQ2     = 49
     RQFP4   = 50
     RQ3P16  = 148
+    RQ8     = 153
     IQ2_XXS = 16
     IQ2_XS  = 17
     IQ3_XXS = 18
@@ -7743,6 +7744,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_RQ2_K_L       = 49  # except 1d tensors
     MOSTLY_RQFP4         = 50  # Rotated FP4, 5.0 bpw except 1d tensors
     MOSTLY_RQ3P16_K_L    = 148 # 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)
+    MOSTLY_RQ8           = 149 # 8.50 bpw Rotated Quant 8-bit (Q8_0 blocks in RQ4-H32/sign basis)
     MOSTLY_RQFP4_K_XL    = 150 # 5.93 bpw RQFP4 XL (Q6 MTP/tails, Q8 embd/output)
 
     GUESSED              = 1024  # not specified in the model file
@@ -7910,6 +7912,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q5_0:    (32, 2 + 4 + 16),
     GGMLQuantizationType.Q5_1:    (32, 2 + 2 + 4 + 16),
     GGMLQuantizationType.Q8_0:    (32, 2 + 32),
+    GGMLQuantizationType.RQ8:     (32, 2 + 32),  # block_q8_0 layout in RQ4-H32/sign rotated basis
     GGMLQuantizationType.Q8_1:    (32, 2 + 2 + 32),
     GGMLQuantizationType.Q2_K:    (256, 2 + 2 + QK_K // 16 + QK_K // 4),
     GGMLQuantizationType.Q3_K:    (256, 2 + QK_K // 4 + QK_K // 8 + 12),

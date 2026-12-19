@@ -25,3 +25,10 @@ void ggml_cuda_rq4_prep_act(
         const float * x, block_q8_1 * vy,
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+// Same forward WHT + q8_1 prep, but for Q8_0/Q8R consumers where the dot
+// kernel only reads ds.x (scale) and never ds.y (block sum). Skips the extra
+// warp reduction so decode-time prep matches plain quantize_q8_1 latency.
+void ggml_cuda_rq4_prep_act_q8(
+        const float * x, block_q8_1 * vy,
+        int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
