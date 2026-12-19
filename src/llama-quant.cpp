@@ -564,6 +564,13 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         return t;
     };
 
+    // Tied embeddings act as the output tensor; honor --output-tensor-type before
+    // the RQ/NVFP4 early-return recipes, matching the normal recipe tail below.
+    if (qs.has_tied_embeddings && category == TENSOR_CATEGORY_TOKEN_EMBD &&
+        qs.params->output_tensor_type < GGML_TYPE_COUNT) {
+        return qs.params->output_tensor_type;
+    }
+
     // RQ8: rotated Q8_0 for every tensor that the Q8_0 recipe would quantize
     // (including token embeddings, which use the inverse-RHT GET_ROWS path).
     // Manual tensor overrides are applied before this function and bypass it.
@@ -2389,7 +2396,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         // Populate f32_sample
         {
             const ggml_type src_type = tensor->type;
-            const ggml_type_traits * traits = ggml_get_type_traits(src_type);
+            const ggml_type_traits * traits = ggml_get_type_traits(
+                src_type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled() ? GGML_TYPE_RQ8 : src_type);
 
             for (int64_t slice = 0; slice < ne2; ++slice) {
                 std::mt19937 rng(djb2_hash((const uint8_t*)name.data(), name.size()) ^ HASH_MAGIC ^ slice);
@@ -3777,6 +3785,33 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
+    // Legacy rotated Q8_0 tensors copied unchanged must retain rq.q8_rot; newly
+    // quantized Q8_0 tensors are plain, so do not leak a stale global flag.
+    {
+        bool output_plain_q8_0 = false;
+        bool output_legacy_q8_0 = false;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (metadata[i].target_type != GGML_TYPE_Q8_0) {
+                continue;
+            }
+            if (tensors[i]->tensor->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled()) {
+                output_legacy_q8_0 = true;
+            } else {
+                output_plain_q8_0 = true;
+            }
+        }
+        if (output_plain_q8_0 && output_legacy_q8_0) {
+            throw std::runtime_error("cannot mix copied legacy rotated Q8_0 tensors and newly quantized plain Q8_0 tensors in one output");
+        }
+        const bool had_key = gguf_find_key(ctx_outs[0].get(), "rq.q8_rot") >= 0;
+        if (output_legacy_q8_0) {
+            if (had_key) { gguf_remove_key(ctx_outs[0].get(), "rq.q8_rot"); }
+            gguf_set_val_bool(ctx_outs[0].get(), "rq.q8_rot", true);
+        } else if (had_key) {
+            gguf_remove_key(ctx_outs[0].get(), "rq.q8_rot");
+        }
+    }
+
     // Bake the effective RQ sign masks into the output so decode does not depend
     // on the environment of the quantize process. Legacy GGUFs without these KVs
     // keep the env/default behavior.
@@ -4139,7 +4174,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                                 se += e*e; s2 += (double) row_src[j]*row_src[j];
                                 maxerr = std::max(maxerr, std::fabs(e));
                             }
-                            s_nmse += se/s2; s_maxerr += maxerr;
+                            s_nmse += s2 > 0 ? se/s2 : 0.0;
+                            s_maxerr = std::max(s_maxerr, maxerr);
                             s_zero  += (double) nzero / (n_per_row/16);
                             s_bias  += bias_sq / (n_per_row/32);
                             ++n_stats_rows;
@@ -4151,7 +4187,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 }
                 if (do_stats && n_stats_rows > 0) {
                     LLAMA_LOG_INFO("stats: nmse=%.6f maxerr=%.6f zero16=%.6f bias_rms=%.6f rows=%" PRId64 "\n",
-                        s_nmse / n_stats_rows, s_maxerr / n_stats_rows, s_zero / n_stats_rows,
+                        s_nmse / n_stats_rows, s_maxerr, s_zero / n_stats_rows,
                         std::sqrt(s_bias / n_stats_rows), n_stats_rows);
                 }
                 LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);

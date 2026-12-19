@@ -50,7 +50,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
-    if (ggml_cuda_is_rq_type(ffn_up->src[0]->type) || ggml_cuda_is_rq_type(ffn_gate->src[0]->type)) {
+    if (ggml_cuda_is_rq_type(ffn_up->src[0]->type) || ggml_rq_is_q8_rot_type(ffn_up->src[0]->type) ||
+        ggml_cuda_is_rq_type(ffn_gate->src[0]->type) || ggml_rq_is_q8_rot_type(ffn_gate->src[0]->type)) {
         return false;
     }
 
@@ -123,7 +124,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
-    if (ggml_cuda_is_rq_type(src0->type)) {
+    if (ggml_cuda_is_rq_type(src0->type) || ggml_rq_is_q8_rot_type(src0->type)) {
         return false;
     }
 
@@ -165,7 +166,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    if (ggml_cuda_is_rq_type(src0->type)) {
+    if (ggml_cuda_is_rq_type(src0->type) || ggml_rq_is_q8_rot_type(src0->type)) {
         return false;
     }
 

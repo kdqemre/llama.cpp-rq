@@ -13,6 +13,15 @@
 #include <cmath>
 #include <cstdlib>
 
+// Legacy Q8R models store rotated Q8_0 weights.  Dequantization in generic CPU
+// paths must use the inverse-RHT RQ8 trait when the legacy flag is active.
+static ggml_to_float_t ggml_cpu_get_to_float(ggml_type type) {
+    if (type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled()) {
+        return ggml_get_type_traits(GGML_TYPE_RQ8)->to_float;
+    }
+    return ggml_get_type_traits(type)->to_float;
+}
+
 // ggml_compute_forward_dup
 
 static void ggml_compute_forward_dup_same_cont(
@@ -483,7 +492,7 @@ static void ggml_compute_forward_dup_from_q(
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_cpu_get_to_float(type);
 
     size_t qk = ggml_blck_size(type);
     const int64_t nr = ggml_nelements(src1) / qk;
@@ -604,7 +613,7 @@ static void ggml_compute_forward_add_q_f32(
 
     const ggml_type type = src0->type;
     const ggml_type dtype = dst->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_cpu_get_to_float(type);
     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(dtype)->from_float;
 
     // we don't support permuted src0 or src1
@@ -956,7 +965,7 @@ static void ggml_compute_forward_add1_q_f32(
     GGML_TENSOR_UNARY_OP_LOCALS
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_cpu_get_to_float(type);
     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(type)->from_float;
 
     // we don't support permuted src0
@@ -4883,7 +4892,7 @@ static void ggml_compute_forward_out_prod_q_f32(
     const int nth = params->nth;
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_cpu_get_to_float(type);
 
     GGML_ASSERT(ne02 == ne12);
     GGML_ASSERT(ne03 == ne13);
@@ -6319,6 +6328,8 @@ void ggml_compute_forward_clamp(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
+    // RQ types have no clamp implementation; supports_op rejects them before dispatch.
+
     const ggml_tensor * src0 = dst->src[0];
 
     switch (src0->type) {
@@ -6368,6 +6379,12 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
+        case GGML_TYPE_RQ2:
+        case GGML_TYPE_RQ3:
+        case GGML_TYPE_RQ3P16:
+        case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQFP4:
+        case GGML_TYPE_RQ8:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");

@@ -257,7 +257,7 @@ def main():
     arch = reader.fields['general.architecture'].contents()
     writer = gguf.GGUFWriter(args.output, arch=arch, endianess=reader.endianess)
     if reader.alignment != 32:
-        writer.add_custom_alignment(reader.alignment)
+        writer.add_custom_alignment(int(reader.alignment))
     out_type = GGMLQuantizationType.Q8_0 if args.legacy_q8r else GGMLQuantizationType.RQ8
     orig_file_type = None
     for field in reader.fields.values():

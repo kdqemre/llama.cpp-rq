@@ -2028,7 +2028,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 ||
-        src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4) {
+        src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4 || ggml_rq_is_q8_rot_type(src0->type)) {
         // Dense only: the rotated F32 staging buffer is contiguous.
         if (ids || ncols > MMVQ_MAX_BATCH_SIZE || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
             return false;

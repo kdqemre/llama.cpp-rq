@@ -30,62 +30,53 @@ static __global__ void k_get_rows_rq4(
     constexpr int SUPERBLOCKS_PER_BLOCK = 8;  // == blockDim.y; one warp per superblock
     const int lane = threadIdx.x;             // 0..31, one element per lane
     const int spw  = threadIdx.y;             // 0..7, which superblock within this block
-    const int64_t z = blockIdx.z;
 
-    if (z >= ne11*ne12) { return; }
     const int64_t nblocks = ne00 / QK_RQ4;
     const int64_t b = (int64_t) blockIdx.y * SUPERBLOCKS_PER_BLOCK + spw;  // recomputed superblock index
     if (b >= nblocks) { return; }
 
     const int i10 = blockIdx.x;
-    const int i11 = z / ne12;
-    const int i12 = z % ne12;
-    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
-    const char * src0_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
-    const block_rq4 * x = (const block_rq4 *) src0_row + b;
-    dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+    for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
+        const int i11 = z / ne12;
+        const int i12 = z % ne12;
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const char * src0_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
+        const block_rq4 * x = (const block_rq4 *) src0_row + b;
+        dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
 
-    const float d   = __low2float(x->dm);
-    const float dmin = __high2float(x->dm);
+        const float d   = __low2float(x->dm);
+        const float dmin = __high2float(x->dm);
 
-    // Per-warp scratch so the SUPERBLOCKS_PER_BLOCK warps never clobber each other.
-    __shared__ float shbuf[SUPERBLOCKS_PER_BLOCK * 32];
-    float * sb = shbuf + spw * 32;
+        for (int sp = 0; sp < 4; sp++) {
+            const int il = sp;
+            const int is = 2 * sp;
+            const uint8_t * q = x->qs + 32 * il;
 
-    for (int sp = 0; sp < 4; sp++) {
-        const int il = sp;
-        const int is = 2 * sp;
-        const uint8_t * q = x->qs + 32 * il;
+            uint8_t sc, m;
+            get_scale_min_k4(is + 0, x->scales, sc, m);
+            const float d1 = d * sc; const float m1 = dmin * m;
+            get_scale_min_k4(is + 1, x->scales, sc, m);
+            const float d2 = d * sc; const float m2 = dmin * m;
 
-        uint8_t sc, m;
-        get_scale_min_k4(is + 0, x->scales, sc, m);
-        const float d1 = d * sc; const float m1 = dmin * m;
-        get_scale_min_k4(is + 1, x->scales, sc, m);
-        const float d2 = d * sc; const float m2 = dmin * m;
+            // Low nibble → sub-block is
+            // Uniform dequant in rotated domain (d1*L - m1, min INSIDE inverse WHT).
+            float val = d1 * (q[lane] & 0xF) - m1;
+            for (int step = 1; step < 32; step <<= 1) {
+                float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
+                val = (lane & step) ? (other - val) : (other + val);
+            }
+            val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
+            dst_row[b * QK_RQ4 + 64*il + lane] = ggml_cuda_cast<dst_t>(val);
 
-        // Low nibble → sub-block is
-        // Uniform dequant in rotated domain (d1*L - m1, min INSIDE inverse WHT).
-        sb[lane] = d1 * (q[lane] & 0xF) - m1;
-        __syncthreads();
-        float val = sb[lane];
-        for (int step = 1; step < 32; step <<= 1) {
-            float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
-            val = (lane & step) ? (other - val) : (other + val);
+            // High nibble → sub-block is+1
+            val = d2 * (q[lane] >> 4) - m2;
+            for (int step = 1; step < 32; step <<= 1) {
+                float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
+                val = (lane & step) ? (other - val) : (other + val);
+            }
+            val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
+            dst_row[b * QK_RQ4 + 64*il + 32 + lane] = ggml_cuda_cast<dst_t>(val);
         }
-        val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
-        dst_row[b * QK_RQ4 + 64*il + lane] = ggml_cuda_cast<dst_t>(val);
-
-        // High nibble → sub-block is+1
-        __syncthreads();
-        sb[lane] = d2 * (q[lane] >> 4) - m2;
-        __syncthreads();
-        val = sb[lane];
-        for (int step = 1; step < 32; step <<= 1) {
-            float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
-            val = (lane & step) ? (other - val) : (other + val);
-        }
-        val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
-        dst_row[b * QK_RQ4 + 64*il + 32 + lane] = ggml_cuda_cast<dst_t>(val);
     }
 }
 
@@ -129,46 +120,41 @@ static __global__ void k_get_rows_rq3(
     constexpr int SUPERBLOCKS_PER_BLOCK = 8;
     const int lane = threadIdx.x;
     const int spw  = threadIdx.y;
-    const int64_t z = blockIdx.z;
 
-    if (z >= ne11*ne12) { return; }
     const int64_t nblocks = ne00 / QK_RQ3;
     const int64_t b = (int64_t) blockIdx.y * SUPERBLOCKS_PER_BLOCK + spw;
     if (b >= nblocks) { return; }
 
     const int i10 = blockIdx.x;
-    const int i11 = z / ne12;
-    const int i12 = z % ne12;
-    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
-    const char * src0_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
-    const block_rq3 * x = (const block_rq3 *) src0_row + b;
-    dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+    for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
+        const int i11 = z / ne12;
+        const int i12 = z % ne12;
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const char * src0_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
+        const block_rq3 * x = (const block_rq3 *) src0_row + b;
+        dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
 
-    const float d   = __low2float(x->dm);
-    const float dmin = __high2float(x->dm);
+        const float d   = __low2float(x->dm);
+        const float dmin = __high2float(x->dm);
 
-    __shared__ float shbuf[SUPERBLOCKS_PER_BLOCK * 32];
-    float * sb = shbuf + spw * 32;
+        for (int sp = 0; sp < 8; sp++) {
+            const int is = sp;
+            uint8_t sc, m;
+            get_scale_min_k4(is, x->scales, sc, m);
+            const float d1 = d * sc; const float m1 = dmin * m;
 
-    for (int sp = 0; sp < 8; sp++) {
-        const int is = sp;
-        uint8_t sc, m;
-        get_scale_min_k4(is, x->scales, sc, m);
-        const float d1 = d * sc; const float m1 = dmin * m;
-
-        const int gi = 32*sp + lane;
-        const uint8_t lo = (x->qs[gi/4] >> (2*(gi & 3))) & 3;
-        const uint8_t hi = (x->hmask[gi/8] >> (gi & 7)) & 1;
-        const uint8_t L = lo | (hi << 2);
-        sb[lane] = d1 * L - m1;
-        __syncthreads();
-        float val = sb[lane];
-        for (int step = 1; step < 32; step <<= 1) {
-            float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
-            val = (lane & step) ? (other - val) : (other + val);
+            const int gi = 32*sp + lane;
+            const uint8_t lo = (x->qs[gi/4] >> (2*(gi & 3))) & 3;
+            const uint8_t hi = (x->hmask[gi/8] >> (gi & 7)) & 1;
+            const uint8_t L = lo | (hi << 2);
+            float val = d1 * L - m1;
+            for (int step = 1; step < 32; step <<= 1) {
+                float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
+                val = (lane & step) ? (other - val) : (other + val);
+            }
+            val = val * (ggml_cuda_rq3_signs_dev[lane] / sqrtf(32.0f));
+            dst_row[b * QK_RQ3 + 32*sp + lane] = ggml_cuda_cast<dst_t>(val);
         }
-        val = val * (ggml_cuda_rq3_signs_dev[lane] / sqrtf(32.0f));
-        dst_row[b * QK_RQ3 + 32*sp + lane] = ggml_cuda_cast<dst_t>(val);
     }
 }
 
@@ -211,44 +197,39 @@ static __global__ void k_get_rows_rq2(
     constexpr int SUPERBLOCKS_PER_BLOCK = 8;
     const int lane = threadIdx.x;
     const int spw  = threadIdx.y;
-    const int64_t z = blockIdx.z;
 
-    if (z >= ne11*ne12) { return; }
     const int64_t nblocks = ne00 / QK_RQ2;
     const int64_t b = (int64_t) blockIdx.y * SUPERBLOCKS_PER_BLOCK + spw;
     if (b >= nblocks) { return; }
 
     const int i10 = blockIdx.x;
-    const int i11 = z / ne12;
-    const int i12 = z % ne12;
-    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
-    const char * src0_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
-    const block_rq2 * x = (const block_rq2 *) src0_row + b;
-    dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+    for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
+        const int i11 = z / ne12;
+        const int i12 = z % ne12;
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const char * src0_row = (const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03;
+        const block_rq2 * x = (const block_rq2 *) src0_row + b;
+        dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
 
-    const float d   = __low2float(x->dm);
-    const float dmin = __high2float(x->dm);
+        const float d   = __low2float(x->dm);
+        const float dmin = __high2float(x->dm);
 
-    __shared__ float shbuf[SUPERBLOCKS_PER_BLOCK * 32];
-    float * sb = shbuf + spw * 32;
+        for (int sp = 0; sp < 8; sp++) {
+            const int is = sp;
+            uint8_t sc, m;
+            get_scale_min_k4(is, x->scales, sc, m);
+            const float d1 = d * sc; const float m1 = dmin * m;
 
-    for (int sp = 0; sp < 8; sp++) {
-        const int is = sp;
-        uint8_t sc, m;
-        get_scale_min_k4(is, x->scales, sc, m);
-        const float d1 = d * sc; const float m1 = dmin * m;
-
-        const int gi = 32*sp + lane;
-        const uint8_t L = (x->qs[gi/4] >> (2*(gi & 3))) & 3;
-        sb[lane] = d1 * L - m1;
-        __syncthreads();
-        float val = sb[lane];
-        for (int step = 1; step < 32; step <<= 1) {
-            float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
-            val = (lane & step) ? (other - val) : (other + val);
+            const int gi = 32*sp + lane;
+            const uint8_t L = (x->qs[gi/4] >> (2*(gi & 3))) & 3;
+            float val = d1 * L - m1;
+            for (int step = 1; step < 32; step <<= 1) {
+                float other = __shfl_xor_sync(0xFFFFFFFF, val, step, 32);
+                val = (lane & step) ? (other - val) : (other + val);
+            }
+            val = val * (ggml_cuda_rq2_signs_dev[lane] / sqrtf(32.0f));
+            dst_row[b * QK_RQ2 + 32*sp + lane] = ggml_cuda_cast<dst_t>(val);
         }
-        val = val * (ggml_cuda_rq2_signs_dev[lane] / sqrtf(32.0f));
-        dst_row[b * QK_RQ2 + 32*sp + lane] = ggml_cuda_cast<dst_t>(val);
     }
 }
 
@@ -289,26 +270,26 @@ static __global__ void k_get_rows_q8_0_rot(
         const size_t s10, const size_t s11, const size_t s12) {
     const int lane = threadIdx.x;
     const int sp   = threadIdx.y;
-    const int64_t z = blockIdx.z;
-    if (z >= ne11*ne12) { return; }
     const int64_t nblocks = ne00 / QK8_0;
     const int64_t b = (int64_t) blockIdx.y * blockDim.y + sp;
     if (b >= nblocks) { return; }
 
     const int i10 = blockIdx.x;
-    const int i11 = z / ne12;
-    const int i12 = z % ne12;
-    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
-    const block_q8_0 * x = (const block_q8_0 *) ((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03) + b;
-    dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+    for (int64_t z = blockIdx.z; z < ne11*ne12; z += gridDim.z) {
+        const int i11 = z / ne12;
+        const int i12 = z % ne12;
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const block_q8_0 * x = (const block_q8_0 *) ((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03) + b;
+        dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
 
-    float val = (float) x->d * (float) x->qs[lane];
-    for (int step = 1; step < 32; step <<= 1) {
-        const float other = __shfl_xor_sync(0xFFFFFFFFu, val, step, 32);
-        val = (lane & step) ? (other - val) : (other + val);
+        float val = (float) x->d * (float) x->qs[lane];
+        for (int step = 1; step < 32; step <<= 1) {
+            const float other = __shfl_xor_sync(0xFFFFFFFFu, val, step, 32);
+            val = (lane & step) ? (other - val) : (other + val);
+        }
+        val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
+        dst_row[b*QK8_0 + lane] = ggml_cuda_cast<dst_t>(val);
     }
-    val = val * (ggml_cuda_rq4_signs_dev[lane] / sqrtf(32.0f));
-    dst_row[b*QK8_0 + lane] = ggml_cuda_cast<dst_t>(val);
 }
 
 template <typename dst_t>

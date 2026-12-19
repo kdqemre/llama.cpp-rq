@@ -434,11 +434,34 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return type == GGML_TYPE_RQ2 || type == GGML_TYPE_RQ3 || type == GGML_TYPE_RQ3P16 ||
                type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQFP4 || type == GGML_TYPE_RQ8;
     };
-    if ((op->op == GGML_OP_CPY || op->op == GGML_OP_SET_ROWS) && is_rq(op->type)) {
+    const auto is_rq_or_q8rot = [&](ggml_type type) {
+        return is_rq(type) || (type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled());
+    };
+    if (op->op == GGML_OP_SET_ROWS && is_rq(op->type)) {
         return false; // RQ CPU traits do not provide from_float for quantized destinations
     }
-    if (op->op == GGML_OP_ADD && (is_rq(src0->type) || is_rq(op->type))) {
+    if (op->op == GGML_OP_CPY) {
+        if (is_rq(src0->type)) {
+            // Same-type byte copy and dequantization to F32 are implemented; other casts abort.
+            if (op->type != src0->type && op->type != GGML_TYPE_F32) {
+                return false;
+            }
+        } else if (is_rq(op->type)) {
+            return false; // no from_float for RQ quantized destination
+        }
+        if (is_rq_or_q8rot(src0->type) && op->type != src0->type && op->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (is_rq_or_q8rot(op->type) && op->type != src0->type) {
+            return false; // cannot requantize into legacy rotated Q8_0 on CPU
+        }
+    }
+    if (op->op == GGML_OP_ADD &&
+        (is_rq_or_q8rot(src0->type) || (src1 && is_rq_or_q8rot(src1->type)) || is_rq_or_q8rot(op->type))) {
         return false; // CPU ADD kernel does not implement RQ source/destination types
+    }
+    if (op->op == GGML_OP_CLAMP && is_rq(src0->type)) {
+        return false; // CPU clamp has no RQ implementation
     }
 
     // check extra buffer types

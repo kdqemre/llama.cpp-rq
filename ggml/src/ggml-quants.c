@@ -6547,8 +6547,14 @@ bool ggml_rq_q8_rot_enabled(void) {
     int v = atomic_load_explicit(&g_rq_q8_rot, memory_order_acquire);
     if (v < 0) {
         const char * env = getenv("GGML_CUDA_MX_ROT");
-        v = (env != NULL && atoi(env) != 0) ? 1 : 0;
-        atomic_store_explicit(&g_rq_q8_rot, v, memory_order_release);
+        const int env_v = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(&g_rq_q8_rot, &expected, env_v,
+                memory_order_acq_rel, memory_order_acquire)) {
+            v = env_v;
+        } else {
+            v = expected; // another thread initialized or explicitly set the flag
+        }
     }
     return v != 0;
 }

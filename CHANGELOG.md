@@ -2,6 +2,20 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.4.2] - 2026-12-20
+
+### Fixed
+
+- Merge preservation: restored the RQ auto-context clamp in `common/fit.cpp` and the eager `np.fromfile` local-tensor read in `gguf-py/gguf/utility.py` that the upstream merge had reverted; preserved tied-embedding `--output-tensor-type` precedence and legacy Q8R metadata/inverse-RHT handling in `llama-quantize` (`rq.q8_rot` is now removed for plain Q8_0 output, retained for copied legacy tensors, and mixed plain/legacy output is rejected).
+- CUDA RQ/RQ8: reject Q8R/RQ fused-MMQ GLU/weight-scale paths instead of silently dropping fusion, harden the dense few-row MMQ guard for RQ8/legacy Q8R, apply inverse-RHT conversion for legacy Q8R cuBLAS fallbacks, make RQ `GET_ROWS` kernels grid-stride over all rows and remove non-uniform block barriers, and make per-TU RQ host sign initialization thread-safe. `test-rq-sync-cuda` now also covers native RQ8 gate/up+GLU graphs.
+- CPU: accurate RQ `supports_op` classification for CPY/SET_ROWS/ADD/CLAMP, legacy Q8R inverse-RHT dequantization in generic dup/add/out-prod/token-embedding paths, and a CAS-safe legacy `ggml_rq_q8_rot_enabled()` initialization.
+- Tooling: both converters cast reader alignment to Python `int` to avoid `uint32` overflow at 4 GiB; MXINT8 control output writes native F16 data and enum BF16 types so cross-endian GGUF inputs work. `--quant-stats` guards zero-signal rows and reports the true maximum absolute error.
+- Tests: full CUDA CTest suite 87/87 and RQ label 10/10 re-run after fixes (including new native RQ8 GLU-sync coverage); fresh 0.8B EN/TR/OOD x b8/b512 KLD matrix matched the prior verified 24-cell matrix exactly; 19-prompt suite matched prior per-prompt results on all 76 runs; synthetic little/big-endian F16/BF16 converter control outputs passed.
+
+### Compatibility
+
+- Upstream base remains `055a5ff6d`; existing RQ tensor and file-type IDs are unchanged.
+
 ## [rq-v1.4.1] - 2026-12-20
 
 ### Fixed

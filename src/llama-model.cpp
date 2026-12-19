@@ -3939,7 +3939,8 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     std::vector<uint8_t> buf(nbytes);
     ggml_backend_tensor_get(tensor, buf.data(), offset, nbytes);
 
-    const ggml_type_traits * traits = ggml_get_type_traits(tensor->type);
+    const ggml_type_traits * traits = ggml_get_type_traits(
+        tensor->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled() ? GGML_TYPE_RQ8 : tensor->type);
     if (tensor->type == GGML_TYPE_F16) {
         ggml_fp16_to_fp32_row((const ggml_fp16_t *) buf.data(), out, nelements);
     } else if (tensor->type == GGML_TYPE_BF16) {

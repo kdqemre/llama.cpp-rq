@@ -834,6 +834,9 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
+            if (ggml_rq_q8_rot_enabled()) {
+                return dequantize_row_rq8_cuda;
+            }
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_RQ8:
             return dequantize_row_rq8_cuda;
@@ -909,6 +912,9 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
+            if (ggml_rq_q8_rot_enabled()) {
+                return dequantize_row_rq8_cuda;
+            }
             if (fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
                 return dequantize_block_q8_0_f16_cuda;
             }
@@ -987,6 +993,9 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
+            if (ggml_rq_q8_rot_enabled()) {
+                return dequantize_row_rq8_cuda;
+            }
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_RQ8:
             return dequantize_row_rq8_cuda;
@@ -1044,7 +1053,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 }
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
-    if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+    if (type == GGML_TYPE_Q8_0 && !ggml_rq_q8_rot_enabled() &&
+        fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
     }
     return nullptr;
@@ -1071,6 +1081,9 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
+            if (ggml_rq_q8_rot_enabled()) {
+                return nullptr; // no non-contiguous inverse-RHT dequantizer for legacy Q8R
+            }
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
@@ -1102,6 +1115,9 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
+            if (ggml_rq_q8_rot_enabled()) {
+                return nullptr; // no non-contiguous inverse-RHT dequantizer for legacy Q8R
+            }
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
@@ -1133,6 +1149,9 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
+            if (ggml_rq_q8_rot_enabled()) {
+                return nullptr; // no non-contiguous inverse-RHT dequantizer for legacy Q8R
+            }
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;

@@ -128,18 +128,17 @@ static __global__ void rq4_prep_act_kernel(
 }
 
 static uint32_t rq4_prep_act_sign_mask() {
-    static uint32_t mask = 0;
-    static bool inited = false;
-    if (!inited) {
+    static const uint32_t mask = []() {
+        uint32_t m = 0;
         float h[32];
         ggml_rq_get_signs(GGML_TYPE_RQ4, h);
         for (int i = 0; i < 32; ++i) {
             if (h[i] >= 0.0f) {
-                mask |= (1u << i);
+                m |= (1u << i);
             }
         }
-        inited = true;
-    }
+        return m;
+    }();
     return mask;
 }
 

@@ -1,7 +1,8 @@
-// Runtime proof that RQ2/RQ3/RQ4/RQFP4/RQ3P16 never take fused-GLU or few-row MMQ
-// paths: a gate/up + GLU graph is built on CPU and CUDA and compared.
+// Runtime proof that RQ2/RQ3/RQ4/RQFP4/RQ3P16/RQ8 gate/up + GLU graphs are
+// numerically correct on CPU and CUDA. Fused-GLU is disabled for RQ/RQ8; dense
+// few-row MMQ is allowed and must match the CPU path within the NMSE bound.
 // n=1 exercises MMVQ/fusion eligibility, n=4 the few-row eligibility range,
-// n=64 full MMQ. Any fused/few-row RQ route asserts or fails the NMSE bound.
+// n=64 full MMQ.
 #include <ggml.h>
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
@@ -85,7 +86,7 @@ int main(void) {
     if (!cuda) { std::puts("CUDA backend not found; skipping"); return 0; }
     if (!cpu) cpu=ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     GGML_ASSERT(cpu);
-    const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4, GGML_TYPE_RQ3P16};
+    const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4, GGML_TYPE_RQ3P16, GGML_TYPE_RQ8};
     const int64_t ns[] = {1,4,64};
     bool ok=true;
     for (ggml_type t : types) for (int64_t n : ns) {

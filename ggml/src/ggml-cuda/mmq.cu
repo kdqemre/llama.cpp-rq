@@ -207,7 +207,9 @@ void ggml_cuda_mul_mat_q(
         src0 = &src0_eff;
     }
     if (ggml_cuda_is_rq_type(src0->type) || q8_rot) {
-        fusion = nullptr;
+        // Fusion is rejected for RQ/Q8R in fusion.cu; never silently drop a
+        // fused GLU/weight-scale request if a new call site slips through.
+        GGML_ASSERT(fusion == nullptr);
     }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.

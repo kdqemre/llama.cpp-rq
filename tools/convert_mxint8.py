@@ -117,7 +117,7 @@ def main():
     arch = reader.fields['general.architecture'].contents()
     writer = gguf.GGUFWriter(args.output, arch=arch, endianess=reader.endianess)
     if reader.alignment != 32:
-        writer.add_custom_alignment(reader.alignment)
+        writer.add_custom_alignment(int(reader.alignment))
     for field in reader.fields.values():
         if field.name in ('general.architecture', 'general.alignment') or field.name.startswith('GGUF.') or field.name.startswith('split.'):
             continue
@@ -142,17 +142,17 @@ def main():
                     W = np.asarray(raw, dtype=np.float32).reshape(nrows, k)
                 out = quant_tensor(W, control=(args.mode == 'control'))
                 if args.mode == 'candidate':
-                    payloads.append((t.name, int(MX_TYPE), out.shape, np.dtype(np.uint8), out.reshape(-1)))
+                    payloads.append((t.name, MX_TYPE, out.shape, np.dtype(np.uint8), out.reshape(-1)))
                 elif t.tensor_type.name == 'BF16':
                     u = out.astype(np.float32).view(np.uint32)
                     lsb = (u >> 16) & 1
                     u2 = u + 0x7FFF + lsb
                     words_out = (u2 >> 16).astype(np.uint16).reshape(nrows, k)
                     db = np.ascontiguousarray(words_out.astype(np.dtype('<u2'))).view(np.uint8)
-                    payloads.append((t.name, int(t.tensor_type), db.shape, np.dtype(np.uint8), db.reshape(-1)))
+                    payloads.append((t.name, GGMLQuantizationType.BF16, db.shape, np.dtype(np.uint8), db.reshape(-1)))
                 else:
-                    db = np.ascontiguousarray(out.astype(np.float16)).view(np.uint8)
-                    payloads.append((t.name, int(t.tensor_type), db.shape, np.dtype(np.uint8), db.reshape(-1)))
+                    f16 = np.ascontiguousarray(out.astype(np.float16)).reshape(nrows, k)
+                    payloads.append((t.name, None, out.shape, np.dtype(np.float16), f16.reshape(-1)))
                 conv += 1
                 continue
         payloads.append((t.name, int(t.tensor_type), raw.shape, raw.dtype, raw.reshape(-1)))

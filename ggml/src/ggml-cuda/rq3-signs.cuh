@@ -52,10 +52,11 @@ static __constant__ float ggml_cuda_rq3_signs_dev[32] = {
 // upload it to THIS TU's `ggml_cuda_rq3_signs_dev`. Call from every RQ3 host
 // entry point before the first kernel launch.
 static inline void ggml_cuda_rq3_init_signs() {
-    static bool inited = false;
-    if (inited) return;
-    float h[32];
-    ggml_rq_get_signs(GGML_TYPE_RQ3, h);
-    cudaMemcpyToSymbol(ggml_cuda_rq3_signs_dev, h, sizeof(h));
-    inited = true;
+    static const bool inited = []() {
+        float h[32];
+        ggml_rq_get_signs(GGML_TYPE_RQ3, h);
+        cudaMemcpyToSymbol(ggml_cuda_rq3_signs_dev, h, sizeof(h));
+        return true;
+    }();
+    (void) inited;
 }

@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-**Latest tag:** [`rq-v1.4.1`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.4.1) · **Upstream llama.cpp base:** `055a5ff6d`
+**Latest tag:** [`rq-v1.4.2`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.4.2) · **Upstream llama.cpp base:** `055a5ff6d`
 
 Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, `RQFP4`, native `RQ8`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
@@ -46,11 +46,11 @@ cmake --build build-cpu --config Release -j \
   --target llama-server llama-cli llama-completion llama-quantize llama-bench
 ```
 
-Pre-built archives are not currently attached to the `rq-v*` tags; build from source using the instructions below. Check the fork version with:
+- Pre-built archives are not currently attached to the `rq-v*` tags; build from source using the instructions above. Check the fork version with:
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.4.1 (upstream base 055a5ff6d)
+# rq-version: rq-v1.4.2 (upstream base 055a5ff6d)
 ```
 
 ## Quantize and run
@@ -99,7 +99,7 @@ Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`
 
 ```text
 version: 1.2.0-dev (build ..., commit ...)
-rq-version: rq-v1.4.1 (upstream base 055a5ff6d)
+rq-version: rq-v1.4.2 (upstream base 055a5ff6d)
 ```
 
 Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; do not renumber either. See [`CHANGELOG.md`](CHANGELOG.md) for the compatibility policy.
@@ -107,7 +107,7 @@ Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `
 ## Validation status
 
 - CUDA kernels validated on RTX 4090 (`sm_89`); CPU build and RQ tests are exercised in CI-style local builds.
-- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.4.1`).
+- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.4.2`).
 - Pre-built binaries are not committed to Git. Release tags mark source snapshots; build from source unless a binary is attached to a release.
 
 ## Reporting issues

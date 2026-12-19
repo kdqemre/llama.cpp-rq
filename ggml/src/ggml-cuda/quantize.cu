@@ -784,21 +784,21 @@ void quantize_row_q8_1_cuda(
 }
 
 static uint32_t quantize_rq_sign_mask(bool rq3_signs, bool rq2_signs) {
-    static uint32_t mask4 = 0, mask3 = 0, mask2 = 0;
-    static bool inited = false;
-    if (!inited) {
+    struct masks_t { uint32_t mask4, mask3, mask2; };
+    static const masks_t masks = []() {
+        masks_t m = {0, 0, 0};
         float h4[32], h3[32], h2[32];
         ggml_rq_get_signs(GGML_TYPE_RQ4, h4);
         ggml_rq_get_signs(GGML_TYPE_RQ3, h3);
         ggml_rq_get_signs(GGML_TYPE_RQ2, h2);
         for (int i = 0; i < 32; ++i) {
-            if (h4[i] >= 0.0f) mask4 |= (1u << i);
-            if (h3[i] >= 0.0f) mask3 |= (1u << i);
-            if (h2[i] >= 0.0f) mask2 |= (1u << i);
+            if (h4[i] >= 0.0f) m.mask4 |= (1u << i);
+            if (h3[i] >= 0.0f) m.mask3 |= (1u << i);
+            if (h2[i] >= 0.0f) m.mask2 |= (1u << i);
         }
-        inited = true;
-    }
-    return rq3_signs ? mask3 : (rq2_signs ? mask2 : mask4);
+        return m;
+    }();
+    return rq3_signs ? masks.mask3 : (rq2_signs ? masks.mask2 : masks.mask4);
 }
 
 template <typename src_t>
