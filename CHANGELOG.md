@@ -2,6 +2,21 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.3.0] - 2026-12-19
+
+### Added
+
+- Native `GGML_TYPE_RQ8 = 153` and `LLAMA_FTYPE_MOSTLY_RQ8 = 149`: `Q8_0` blocks (34 B / 32 weights) stored in the RQ4 H32/sign basis with per-tensor rotation semantics. Legacy Q8R (`Q8_0` + `rq.q8_rot=true`) remains supported.
+- Shape-adaptive RQ8/Q8R hybrid CUDA dispatch: promoted FP16-shadow/CUTLASS path for small prefill matrices (bundled CUTLASS headers under `third_party/cutlass`) and native int8 `MMQ`/`MMVQ`/`MMQ_FEW` for large matrices and decode; CPU/CUDA quantize/dequantize, CPU/CUDA `GET_ROWS` inverse RHT, and mixed `Q8_0`+`RQ8` graphs.
+- `tools/convert_q8_rot.py` (default native RQ8; `--cov`, `--include`/`--exclude`, `--legacy-q8r`), `tools/convert_mxint8.py`, RQ8 per-tensor recipe support in `llama-quantize`, and CUDA regression tests (`test-rq8-cuda`, `test-q8rot-cuda`, `test-mxfp8-cuda`, `test-mxint8-cuda`).
+- Validation on Qwen3.5-0.8B and SmolLM3-3B: targeted `ctest` 6/6 passed; 19-prompt parity `17/19` and `16/19`; `320/320` and `326/326` tensor payload bytes matched legacy Q8R; controlled paired prefill/decode comparisons showed no statistically significant regression.
+
+### Compatibility
+
+- Existing RQ tensor/file-type IDs are unchanged. New IDs: `GGML_TYPE_RQ8 = 153`, `LLAMA_FTYPE_MOSTLY_RQ8 = 149`.
+- Standard upstream `llama.cpp` cannot load RQ8 tensors; use this fork.
+- Upstream base remains `4066b9d40`.
+
 ## [rq-v1.2.0] - 2026-12-18
 
 ### Added

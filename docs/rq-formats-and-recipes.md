@@ -1,6 +1,6 @@
 # RQ formats and recipes
 
-This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.2.0`**; latest merged upstream base: **`4066b9d40`** (upstream `llama.cpp`, 2026-12-05).
+This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.3.0`**; latest merged upstream base: **`4066b9d40`** (upstream `llama.cpp`, 2026-12-05).
 
 ## Why rotation
 
@@ -23,8 +23,18 @@ RQFP4 stores two 32-element WHT sub-blocks per 64-weight block and uses the RQ4 
 | `RQ3P16` | `148` | `124 B / 256` | 3.875 | 3-bit payload; 16 × 6-bit `(sc, m)` per 256 |
 | `RQ4` | `47` | `144 B / 256` | 4.50 | Byte-identical layout to `block_q4_K` |
 | `RQFP4` | `50` | `40 B / 64` | 5.00 | Uniform 4-bit codes; per-32 FP16 `d`/`dmin` |
+| `RQ8` | `153` | `34 B / 32` | 8.50 | `block_q8_0` layout in RQ4 H32/sign basis; per-tensor rotation; whole-model ftype `149` |
 
 `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces. The small numeric overlaps are historical; do not treat them as interchangeable. Existing enum IDs are immutable for minor/patch releases.
+
+## Native RQ8
+
+`RQ8` stores one 34-byte `block_q8_0` per 32 weights in the RQ4 H32/sign rotated basis. Rotation is carried by the tensor type (`GGML_TYPE_RQ8 = 153`), not a model-wide flag, so RQ8 tensors can be mixed with `Q8_0`/`BF16`/`F16` tensors in one model. The legacy Q8R profile (`Q8_0` + `rq.q8_rot=true`) remains supported.
+
+- Whole-model file type: `LLAMA_FTYPE_MOSTLY_RQ8 = 149`.
+- Direct RTN quantization: `llama-quantize model-f16.gguf model-rq8.gguf RQ8`.
+- Covariance-aware conversion: `python3 tools/convert_q8_rot.py model.gguf model-rq8.gguf --cov cov.rqcov` (optional `--include`/`--exclude` for single-layer or mixed RQ8 selection; `--legacy-q8r` keeps the legacy Q8R profile).
+- CUDA dispatch uses the promoted FP16-shadow/CUTLASS path for small prefill matrices and native int8 `MMQ`/`MMVQ`/`MMQ_FEW` for large matrices and decode. `GGML_CUDA_Q8R_F16=0` disables the FP16-shadow path for experiments.
 
 ## Presets
 
@@ -92,7 +102,7 @@ For a multi-architecture build, pass the target architectures explicitly, for ex
 -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"
 ```
 
-RTX 4090 validation used `sm_89`. Published CUDA binaries are architecture-specific; build for your GPU's compute capability.
+RTX 4090 validation used `sm_89`. Published CUDA binaries are architecture-specific; build for your GPU's compute capability. `third_party/cutlass/include` is bundled and auto-detected by CMake for the RQ8/Q8R FP16-shadow prefill path; without CUTLASS the CUDA backend falls back to the int8 MMQ/MMVQ path.
 
 ## MoE note
 

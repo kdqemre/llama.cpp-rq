@@ -5,9 +5,9 @@
 [![Release](https://img.shields.io/github/v/release/kdqemre/llama.cpp-rq?label=release&color=brightgreen)](https://github.com/kdqemre/llama.cpp-rq/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-**Latest release:** [`rq-v1.2.0`](https://github.com/kdqemre/llama.cpp-rq/releases) · **Upstream llama.cpp base:** `4066b9d40`
+**Latest release:** [`rq-v1.3.0`](https://github.com/kdqemre/llama.cpp-rq/releases) · **Upstream llama.cpp base:** `4066b9d40`
 
-Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, `RQFP4`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
+Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, `RQFP4`, native `RQ8`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
 ## Formats and presets
 
@@ -19,6 +19,7 @@ Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a 
 | `RQ4` | `47` | `144 B / 256` | 4.50 | Fidelity-first RQ tier |
 | `RQFP4` | `50` | `40 B / 64` | 5.00 | Fast 4-bit-class decode |
 | `RQFP4_K_XL` | `150` | `RQFP4` + `Q6_K` + `Q8_0` | ≈5.68–5.93 measured | 24 GB quality-first flagship |
+| `RQ8` | `153` (`ftype 149`) | `34 B / 32` | 8.50 | Native rotated Q8 (`Q8_0` blocks in RQ4 H32/sign basis); per-tensor or mixed use; hybrid FP16-shadow/int8 CUDA dispatch |
 
 Exact block layouts, routing tables, and compatibility rules: [`docs/rq-formats-and-recipes.md`](docs/rq-formats-and-recipes.md).
 
@@ -50,7 +51,7 @@ Pre-built Linux CUDA and AVX2 CPU archives are planned for each `rq-v*` release.
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.2.0 (upstream base 4066b9d40)
+# rq-version: rq-v1.3.0 (upstream base 4066b9d40)
 ```
 
 ## Quantize and run
@@ -63,6 +64,10 @@ Pre-built Linux CUDA and AVX2 CPU archives are planned for each `rq-v*` release.
 ./build/bin/llama-quantize model-bf16.gguf model-rq3p16.gguf RQ3P16_K_L
 ./build/bin/llama-quantize model-bf16.gguf model-rq4.gguf RQ4_K_L
 ./build/bin/llama-quantize model-bf16.gguf model-rqfp4.gguf RQFP4
+
+# Native RQ8 (optional covariance-aware rounding)
+python3 tools/convert_q8_rot.py model.gguf model-rq8.gguf --cov cov.rqcov
+./build/bin/llama-quantize model-bf16.gguf model-rq8-rtn.gguf RQ8
 
 # Serve
 ./build/bin/llama-server -m model-rqfp4_k_xl.gguf -ngl 99 -c 8192 -fa on
@@ -91,11 +96,11 @@ All numbers are from an RTX 4090 24 GB. Speeds are **not comparable across power
 
 ## Compatibility
 
-Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`, `150`). Use this fork or a binary built from it. The runtime emits both the upstream version line and the fork line:
+Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`, `149`, `150`, `153`): `RQ8` uses `GGML_TYPE_RQ8 = 153` and `LLAMA_FTYPE_MOSTLY_RQ8 = 149`. The legacy Q8R profile (`Q8_0` tensors plus `rq.q8_rot=true`) remains supported. Use this fork or a binary built from it. The runtime emits both the upstream version line and the fork line:
 
 ```text
 version: 1.1.1-dev (build ..., commit ...)
-rq-version: rq-v1.2.0 (upstream base 4066b9d40)
+rq-version: rq-v1.3.0 (upstream base 4066b9d40)
 ```
 
 Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; do not renumber either. See [`CHANGELOG.md`](CHANGELOG.md) for the compatibility policy.
@@ -103,7 +108,7 @@ Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `
 ## Validation status
 
 - CUDA kernels validated on RTX 4090 (`sm_89`); CPU build and RQ tests are exercised in CI-style local builds.
-- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.2.0`).
+- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.3.0`).
 - Pre-built binaries are not committed to Git. Release archives are attached to `rq-v*` tags.
 
 ## Reporting issues
