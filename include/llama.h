@@ -164,6 +164,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_RQ2_K_L       = 49, // 2.50 bpw Rotated Quant 2-bit Large
         LLAMA_FTYPE_MOSTLY_RQFP4         = 50, // Rotated FP4: uniform 16-level with per-32 FP16 scale/min (WHT), 5.0 bpw except 1d tensors
         LLAMA_FTYPE_MOSTLY_RQFP4_K_XL    = LLAMA_FTYPE_MOSTLY_RQFP4 + 100, // 5.93 bpw RQFP4 XL: Q6 tail roles/MTP, Q8 embd/output, fast RQFP4 ffn
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_RQ3P16_K_L    = 148, // 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)
         LLAMA_FTYPE_MOSTLY_RQ8           = 149, // 8.50 bpw Rotated Quant 8-bit (Q8_0 blocks in RQ4-H32/sign basis)
 
@@ -456,6 +457,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -482,6 +489,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
         bool quant_stats;                                           // print per-tensor quantize/dequantize error statistics
     } llama_model_quantize_params;
 
@@ -608,8 +616,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1221,7 +1232,7 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
@@ -1345,6 +1356,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(

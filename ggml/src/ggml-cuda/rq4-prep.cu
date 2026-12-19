@@ -4,6 +4,9 @@
 // 11-arg prep API + FP32 Sa sidecar matches what the RQ4 MMVQ/MMQ dispatch calls.
 
 #include "common.cuh"
+#include "common-fastdiv.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "rq4-prep.cuh"
 #include "rq4-signs.cuh"
 

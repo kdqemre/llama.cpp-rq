@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 void ggml_cuda_dequantize_mxfp8_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, void * dst_f16, cudaStream_t stream_override = nullptr);
 void ggml_cuda_dequantize_dense_compressed_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, void * dst_f16, cudaStream_t stream_override = nullptr);

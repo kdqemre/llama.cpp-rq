@@ -3,6 +3,9 @@
 // sidecar), only the sign source differs (ggml_cuda_rq2_signs_dev).
 
 #include "common.cuh"
+#include "common-fastdiv.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "rq2-prep.cuh"
 #include "rq2-signs.cuh"
 

@@ -3,6 +3,9 @@
 // ggml_cuda_rq3_signs_dev sign source.
 
 #include "common.cuh"
+#include "common-fastdiv.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "rq3-prep.cuh"
 #include "rq3-signs.cuh"
 

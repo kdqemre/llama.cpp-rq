@@ -15,7 +15,6 @@ class NemoChonkModel(TextModel):
     model_arch = gguf.MODEL_ARCH.NEMOCHONK
     is_mistral_format = True
     supports_mtp_export = True
-    supports_mtp_export = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -28,26 +27,26 @@ class NemoChonkModel(TextModel):
         self.blocks = re.findall(r"[M*][-E]?", pattern)
         if "".join(self.blocks) != pattern:
             raise ValueError(f"Invalid NemoChonk layer pattern: {pattern}")
-        if self.mtp_only:
-            raise ValueError("NemoChonk does not support an MTP-only export")
-        if self.mtp_only:
-            raise ValueError("NemoChonk does not support an MTP-only export")
-        self.n_trunk = len(self.blocks)
-        # the MTP head is one more block: attention and an expert FFN on a single residual stream
-        self.has_mtp = not self.no_mtp and "mtp" in self.hparams
+        mtp = self.hparams.get("mtp") or {}
+        self.has_mtp = self.mtp_only or (not self.no_mtp and bool(mtp))
         if self.has_mtp:
-            mtp = self.hparams["mtp"]
-            if mtp["n_layers"] != 1 or not mtp["is_moe"]:
-                raise ValueError("Unsupported NemoChonk MTP head")
+            if mtp.get("n_layers") != 1 or not mtp.get("is_moe") or mtp.get("norm_strategy") != "megatron":
+                raise ValueError("Expected one NemoChonk MTP MoE layer with Megatron norms")
+            if not self.mtp_only and any(mtp["dsa"][k] != self.hparams["dsa"][k] for k in ("n_heads", "head_dim", "topk", "norm_eps")):
+                raise ValueError("NemoChonk MTP has different DSA parameters, export with --no-mtp and --mtp separately")
             self.blocks.append("*E")
         self.block_count = len(self.blocks)
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
         self.hparams["n_kv_heads"] = [0 if "M" in b else self.hparams["n_kv_heads"] for b in self.blocks]
         self.hparams["hidden_dim"] = [self.hparams["hidden_dim"] if "-" in b else 0 for b in self.blocks]
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
-        if name.startswith("mtp_") and cls.no_mtp:
+        if cls.mtp_only:
+            if not name.startswith("mtp_") and name not in ("tok_embeddings.weight", "output.weight"):
+                return None
+        elif cls.no_mtp and name.startswith("mtp_"):
             return None
         if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log")):
             name += ".weight"
@@ -62,7 +61,10 @@ class NemoChonkModel(TextModel):
         super().set_gguf_parameters()
         w = self.gguf_writer
         hp = self.hparams
-        moe, gdp, dsa = hp["moe"], hp["gdp"], hp["dsa"]
+        moe, gdp = hp["moe"], hp["gdp"]
+        dsa = hp["mtp"]["dsa"] if self.mtp_only else hp["dsa"]
+        if self.has_mtp:
+            w.add_nextn_predict_layers(1)
         residual = hp["residual"]["wide_residual"]
         w.add_expert_count(moe["num_experts"])
         w.add_expert_used_count(moe["num_experts_per_tok"])
@@ -88,25 +90,6 @@ class NemoChonkModel(TextModel):
         if gdp["decay"]["lower_bound"] is not None:
             w.add_ssm_decay_min(gdp["decay"]["lower_bound"])
         w.add_hyper_connection_count(residual["num_residuals"])
-        if self.has_mtp:
-            w.add_nextn_predict_layers(1)
-
-    @staticmethod
-    def _fp8_round(weight: Tensor, scale: Tensor, block_size: int) -> Tensor:
-        # E4M3: 4 significant bits, subnormals below 2^-6, max 448
-        scale = scale.float().repeat_interleave(block_size, dim=1)
-        x = (weight.float() / scale).clamp(-448.0, 448.0)
-        step = torch.exp2(torch.floor(torch.log2(x.abs())).clamp(min=-6.0) - 3.0)
-        return torch.round(x / step) * step * scale
-
-    # the longer prefixes first
-    _MTP_NAMES = {
-        "mtp_layers.0.": "layers.{bid}.",
-        "mtp_linear.":   "model.layers.{bid}.eh_proj.",
-        "mtp_norm_e.":   "model.layers.{bid}.enorm.",
-        "mtp_norm_h.":   "model.layers.{bid}.hnorm.",
-        "mtp_norm.":     "model.layers.{bid}.shared_head.norm.",
-    }
 
     def _reorder_updates(self, weight: Tensor) -> Tensor:
         # delta-net processes all heads of one update before the next update
@@ -114,33 +97,31 @@ class NemoChonkModel(TextModel):
         return weight.reshape(gdp["n_qk_heads"], gdp["num_householder"], -1, weight.shape[1]).transpose(0, 1).reshape_as(weight)
 
     def prepare_tensors(self):
+        if q := self.hparams.get("quantization"):
+            self.hparams["quantization_config"] = {
+                "quant_method": "fp8",
+                "weight_block_size": [q["block_size_out"], q["block_size_in"]],
+            }
         block_ids = [bid for bid, block in enumerate(self.blocks) for _ in block]
         tensors = {}
         for name, load in self.model_tensors.items():
-            if name.startswith("layers."):
+            if name.endswith(".qscale_weight"):
+                weight = self.model_tensors[name.removesuffix("qscale_weight") + "weight"]
+                if weight().dtype == torch.bfloat16:
+                    continue
+            if name.startswith("mtp_layers.0."):
+                name = f"layers.{self.block_count - 1}." + name.removeprefix("mtp_layers.0.")
+            elif name.startswith("layers."):
                 _, idx, rest = name.split(".", 2)
                 name = f"layers.{block_ids[int(idx)]}.{rest}"
-            else:
-                for src, dst in self._MTP_NAMES.items():
-                    if name.startswith(src):
-                        name = dst.format(bid=self.n_trunk) + name.removeprefix(src)
-                        break
             if name in tensors:
                 raise ValueError(f"Duplicate NemoChonk tensor: {name}")
             tensors[name] = load
-        # the BF16 weights hold the real values, qscale_weight is only their FP8 grid:
-        # round them to it as the reference does at load time, without rescaling them
-        if q := self.hparams.get("quantization"):
-            if q["qformat_weight"] != "fp8_e4m3" or q["block_size_out"] != 1:
-                raise ValueError("Unsupported NemoChonk weight quantization")
-            for name in [n for n in tensors if n.endswith(".qscale_weight")]:
-                scale = tensors.pop(name)
-                weight_name = name.removesuffix("qscale_weight") + "weight"
-                weight = tensors[weight_name]
-                tensors[weight_name] = lambda w=weight, s=scale, bs=q["block_size_in"]: self._fp8_round(w(), s(), bs)
         self.model_tensors = tensors
 
         for bid, block in enumerate(self.blocks):
+            if self.mtp_only and bid != self.block_count - 1:
+                continue
             if "M" in block:
                 q, k, v = (tensors.pop(f"layers.{bid}.attention.{p}_conv1d.weight")() for p in "qkv")
                 kernel = torch.cat((q, self._reorder_updates(k), self._reorder_updates(v)))
@@ -158,6 +139,15 @@ class NemoChonkModel(TextModel):
         super().prepare_tensors()
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
+        if name.startswith("mtp_"):
+            kind = {
+                "mtp_linear.weight": T.NEXTN_EH_PROJ,
+                "mtp_norm_e.weight": T.NEXTN_ENORM,
+                "mtp_norm_h.weight": T.NEXTN_HNORM,
+                "mtp_norm.weight": T.NEXTN_SHARED_HEAD_NORM,
+            }[name]
+            yield self.format_tensor_name(kind, self.block_count - 1), data_torch
+            return
         # the stream weights are constant, so apply sigmoid once during conversion
         if name.endswith(".read_logit.weight"):
             data_torch = torch.sigmoid(data_torch)

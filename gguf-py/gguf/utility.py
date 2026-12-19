@@ -284,8 +284,7 @@ class LocalTensor:
     data_range: LocalTensorRange
 
     def mmap_bytes(self) -> np.ndarray:
-        # a plain read: faulting a cold private mapping in page by page is two orders of magnitude slower
-        return np.fromfile(self.data_range.filename, dtype=np.uint8, count=self.data_range.size, offset=self.data_range.offset)
+        return np.memmap(self.data_range.filename, mode='c', offset=self.data_range.offset, shape=self.data_range.size)
 
 
 class SafetensorsLocal:

@@ -2,6 +2,18 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.4.0] - 2026-12-19
+
+### Changed
+
+- Synced the fork with upstream `llama.cpp` `master` at `055a5ff6dc75d2d1bd8b98ea808ee3dac367a904` (2026-12-19), preserving the RQ format implementations, presets, hybrid CUDA dispatch, converter tooling, and tensor-selection paths.
+- Updated the runtime fork identity to `rq-v1.4.0` (`RQ_UPSTREAM_BASE=055a5ff6d`).
+
+### Compatibility
+
+- Existing RQ tensor and file-type IDs are unchanged. Standard upstream `llama.cpp` still cannot load RQ tensor/file types.
+- Validated on the merged tree: CPU `test-rq2-cpu`, `test-quantize-fns`, `test-quantize-target`, `test-mtmd-impl`, `test-backend-ops --check-groups`, and `test-llama-archs -a nemochonk` passed; CUDA `ctest -L rq` passed 10/10. End-to-end 0.8B RQ3P16_K_L CUDA PPL (`9.3178`) matched CPU (`9.3016`), and all shipped RQ presets loaded and ran in CUDA smoke tests.
+
 ## [rq-v1.3.0] - 2026-12-19
 
 ### Added

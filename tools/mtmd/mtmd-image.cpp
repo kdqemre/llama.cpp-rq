@@ -33,6 +33,65 @@ void mtmd_image_preproc_out::append_overview(const mtmd_hparams & hparams, const
     }
 }
 
+// cv2.INTER_CUBIC on float32 pixels, without antialiasing or clipping
+void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size) {
+    const auto src = img.get_size();
+    if (src == size) {
+        from_u8(img);
+        return;
+    }
+    set_size(size, img.is_placeholder(), false);
+    if (img.is_placeholder()) {
+        return;
+    }
+
+    struct filter {
+        int idx[4];
+        float w[4];
+    };
+    auto filters = [](int in, int out) {
+        std::vector<filter> result(out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos = (i + 0.5) * scale - 0.5;
+            const int base = int(std::floor(pos));
+            const float x = pos - base;
+            const float y = 1.0f - x;
+            auto & f = result[i];
+            for (int j = 0; j < 4; ++j) {
+                f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            }
+            f.w[0] = a*x*y*y;
+            f.w[1] = ((a + 2)*x - (a + 3))*x*x + 1;
+            f.w[2] = ((a + 2)*y - (a + 3))*y*y + 1;
+            f.w[3] = 1 - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+
+    const auto cols = filters(src.width,  size.width);
+    const auto rows = filters(src.height, size.height);
+    size_t offset = 0;
+    for (const auto & row : rows) {
+        for (const auto & col : cols) {
+            float rgb[3] = {};
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 4; ++i) {
+                    const auto pixel = img.get_pixel(col.idx[i], row.idx[j]);
+                    const float w = col.w[i] * row.w[j];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] += pixel[c] * w;
+                    }
+                }
+            }
+            for (float v : rgb) {
+                buf[offset++] = v / 255.0f;
+            }
+        }
+    }
+}
+
 // set of tools to manipulate images
 // in the future, we can have HW acceleration by allowing this struct to access 3rd party lib like imagick or opencv
 struct img_tool {
@@ -118,6 +177,16 @@ struct img_tool {
         bool round_half_even = false; // Python round() instead of std::round
     };
 
+    // the short edge of a very thin image is raised to align_size, so the area can be above max_pixels: cut the long edge
+    static mtmd_image_size limit_long_edge(mtmd_image_size size, int align_size, int max_pixels) {
+        if ((int64_t) size.width * size.height > max_pixels) {
+            int & long_edge  = size.width > size.height ? size.width  : size.height;
+            int & short_edge = size.width > size.height ? size.height : size.width;
+            long_edge = std::max(align_size, max_pixels / short_edge / align_size * align_size);
+        }
+        return size;
+    }
+
     // calculate the size of the **resized** image, while preserving the aspect ratio and
     // aligning to the nearest multiple of align_size ("smart_resize" in transformers code)
     static mtmd_image_size calc_size_preserved_ratio(const mtmd_image_size & inp_size, const calc_size_opt & opts) {
@@ -157,82 +226,13 @@ struct img_tool {
             w_bar = ceil_by_factor(width * beta);
         }
 
+        if (opts.max_pixels > 0) {
+            return limit_long_edge({w_bar, h_bar}, opts.align_size, opts.max_pixels);
+        }
         return {w_bar, h_bar};
     }
 
     // draw src image into dst image at offset (offset_x, offset_y)
-    // OpenCV INTER_CUBIC on float pixels (A = -0.75), as mistral-common resizes: aligned pixel centers, 4 taps,
-    // replicated borders, no antialiasing, and no rounding or clamping to [0, 255] before the normalization
-    static void resize_bicubic_f32(const mtmd_image_u8 & src, mtmd_image_f32 & dst, const mtmd_image_size & target) {
-        dst.set_size(target, src.is_placeholder(), false);
-        if (src.is_placeholder()) {
-            return;
-        }
-
-        struct taps {
-            int   idx[4];
-            float w[4];
-        };
-        const auto make_taps = [](int n_dst, int n_src) {
-            const float  A     = -0.75f;
-            const double scale = (double) n_src / n_dst;
-
-            std::vector<taps> res(n_dst);
-            for (int i = 0; i < n_dst; ++i) {
-                float f = (float) ((i + 0.5)*scale - 0.5);
-                const int i0 = (int) std::floor(f);
-                f -= i0;
-
-                auto & t = res[i];
-                t.w[0] = ((A*(f + 1) - 5*A)*(f + 1) + 8*A)*(f + 1) - 4*A;
-                t.w[1] = ((A + 2)*f - (A + 3))*f*f + 1;
-                t.w[2] = ((A + 2)*(1 - f) - (A + 3))*(1 - f)*(1 - f) + 1;
-                t.w[3] = 1.0f - t.w[0] - t.w[1] - t.w[2];
-                for (int k = 0; k < 4; ++k) {
-                    t.idx[k] = std::min(std::max(i0 - 1 + k, 0), n_src - 1);
-                }
-            }
-            return res;
-        };
-
-        const int sw = src.get_size().width;
-        const int sh = src.get_size().height;
-        const int dw = target.width;
-        const int dh = target.height;
-
-        const auto tx = make_taps(dw, sw);
-        const auto ty = make_taps(dh, sh);
-        const auto & in = src.get_ro_buf();
-
-        // the rows first, then the columns
-        std::vector<float> tmp((size_t) sh*dw*3);
-        for (int y = 0; y < sh; ++y) {
-            for (int x = 0; x < dw; ++x) {
-                for (int c = 0; c < 3; ++c) {
-                    float v = 0.0f;
-                    for (int k = 0; k < 4; ++k) {
-                        v += tx[x].w[k]*in[((size_t) y*sw + tx[x].idx[k])*3 + c];
-                    }
-                    tmp[((size_t) y*dw + x)*3 + c] = v;
-                }
-            }
-        }
-
-        std::vector<float> out((size_t) dh*dw*3);
-        for (int y = 0; y < dh; ++y) {
-            for (int x = 0; x < dw; ++x) {
-                for (int c = 0; c < 3; ++c) {
-                    float v = 0.0f;
-                    for (int k = 0; k < 4; ++k) {
-                        v += ty[y].w[k]*tmp[((size_t) ty[y].idx[k]*dw + x)*3 + c];
-                    }
-                    out[((size_t) y*dw + x)*3 + c] = v/255.0f;
-                }
-            }
-        }
-        dst.cpy_buf(out);
-    }
-
     static void composite(mtmd_image_u8 & dst, const mtmd_image_u8 & src, int offset_x, int offset_y) {
         if (src.is_placeholder()) {
             // no-op for placeholder image
@@ -748,7 +748,7 @@ mtmd_image_size mtmd_image_preprocessor_llava_uhd::get_best_resize(const mtmd_im
     mtmd_image_size res;
     res.width  = ensure_divide(width,  patch_size);
     res.height = ensure_divide(height, patch_size);
-    return res;
+    return img_tool::limit_long_edge(res, patch_size, mtmd_hparams::uhd_max_pixels(scale_resolution, patch_size));
 }
 
 mtmd_image_size mtmd_image_preprocessor_llava_uhd::resize_maintain_aspect_ratio(const mtmd_image_size & orig, const mtmd_image_size & target_max) const {
@@ -896,8 +896,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const mtmd_i
 
 mtmd_image_preproc_out mtmd_image_preprocessor_kimik25::preprocess(const mtmd_image_u8 & img) const {
     GGML_ASSERT(hparams.image_max_pixels > 0);
-    // patch_limit_on_one_side from the preprocessor config, same for K2.5 and K3.1
-    const int     side_limit     = 512;
+    const int     side_limit     = hparams.kimik25_side_limit;
     const int     ps             = hparams.patch_size;
     const int64_t in_patch_limit = hparams.image_max_pixels / (ps * ps);
     const int     width          = img.get_size().width;
@@ -991,6 +990,18 @@ mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::resize_to(const mtmd_ima
 // mtmd_image_preprocessor_lfm3vl
 //
 
+mtmd_image_preproc_out mtmd_image_preprocessor_lfm3vl::preprocess(const mtmd_image_u8 & img) const {
+    const auto size = img.get_size();
+    const int64_t n_pixels = (int64_t) size.width * size.height;
+    if (hparams.image_input_max_pixels <= 0 || n_pixels <= hparams.image_input_max_pixels) {
+        return mtmd_image_preprocessor_qwen3vl::preprocess(img);
+    }
+    const double scale = std::sqrt((double) hparams.image_input_max_pixels / n_pixels);
+    mtmd_image_u8 capped;
+    img_tool::resize(img, capped, {std::max(1, (int) (size.width * scale)), std::max(1, (int) (size.height * scale))}, RESIZE_ALGO_BICUBIC, PAD_NONE);
+    return mtmd_image_preprocessor_qwen3vl::preprocess(capped);
+}
+
 mtmd_image_size mtmd_image_preprocessor_lfm3vl::target_size(const mtmd_image_size & original_size) const {
     return smart_resize(original_size.width, original_size.height, hparams.patch_size * hparams.n_merge,
                         hparams.image_min_pixels, hparams.image_max_pixels);
@@ -1072,11 +1083,17 @@ mtmd_image_preproc_out mtmd_image_preprocessor_glm5v::preprocess(const mtmd_imag
 mtmd_image_size mtmd_image_preprocessor_longest_edge::get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size) {
     GGML_ASSERT(hparams.image_longest_edge > 0);
     mtmd_image_size size = original_size;
-    if (hparams.image_floor_before_align) {
+    if (hparams.image_floor_before_align || hparams.image_round_half_even) {
         const double ratio = double(std::max(size.width, size.height)) / hparams.image_longest_edge;
         if (ratio > 1.0) {
-            size.width  = static_cast<int>(std::floor(size.width / ratio));
-            size.height = static_cast<int>(std::floor(size.height / ratio));
+            auto resize = [&](int edge) {
+                if (hparams.image_round_half_even) {
+                    return std::max(1, static_cast<int>(std::nearbyint(edge / ratio)));
+                }
+                return static_cast<int>(std::floor(edge / ratio));
+            };
+            size.width  = resize(size.width);
+            size.height = resize(size.height);
             if (size.width <= 0 || size.height <= 0) {
                 throw std::runtime_error("image dimensions must be positive after resizing");
             }
@@ -1097,22 +1114,18 @@ mtmd_image_size mtmd_image_preprocessor_longest_edge::get_target_size(const mtmd
 }
 
 mtmd_image_preproc_out mtmd_image_preprocessor_longest_edge::preprocess(const mtmd_image_u8 & img) const {
-    mtmd_image_u8 resized_image;
     const mtmd_image_size target_size = get_target_size(hparams, img.get_size());
-    if (hparams.image_resize_algo & RESIZE_ALGO_FLAG_F32) {
-        GGML_ASSERT(hparams.image_resize_pad == PAD_NONE);
-        mtmd_image_f32 resized;
-        img_tool::resize_bicubic_f32(img, resized, target_size);
-        mtmd_image_preproc_out output;
-        output.append(hparams, resized, true);
-        return output;
-    }
-    img_tool::resize(img, resized_image, target_size,
-                        hparams.image_resize_algo,
-                        hparams.image_resize_pad,
-                        hparams.image_pad_color);
     mtmd_image_preproc_out output;
-    output.append(hparams, resized_image, true);
+    if (hparams.image_resize_algo & RESIZE_ALGO_FLAG_OPENCV) {
+        GGML_ASSERT(hparams.image_resize_algo == (RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV));
+        mtmd_image_f32 resized;
+        resized.resize_bicubic_opencv(img, target_size);
+        output.append(hparams, resized);
+    } else {
+        mtmd_image_u8 resized;
+        img_tool::resize(img, resized, target_size, hparams.image_resize_algo, hparams.image_resize_pad, hparams.image_pad_color);
+        output.append(hparams, resized);
+    }
     return output;
 }
 
@@ -1191,7 +1204,7 @@ mtmd_image_size mtmd_image_preprocessor_lfm2::smart_resize(
         w_bar = static_cast<int>(std::ceil(width  * beta / align_size)) * align_size;
     }
 
-    return {w_bar, h_bar};
+    return img_tool::limit_long_edge({w_bar, h_bar}, align_size, hparams.image_max_pixels);
 }
 
 mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions(const mtmd_image_size & original_size) const {
@@ -2223,6 +2236,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
     mtmd_image_preproc_out output;
     output.append(hparams, resized_image, true);
     return output;
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const mtmd_image_u8 & img) const {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge * hparams.video_pool_factor;
+    const int max_tokens = hparams.video_max_frame_tokens;
+
+    const mtmd_image_size original_size = img.get_size();
+    const mtmd_image_size target_size   = muse_glimmer_grid_size(
+        original_size.width, original_size.height, patch_hw, max_tokens);
+
+    mtmd_image_u8 resized_image;
+    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, resized_image, true);
+    return output;
+}
+
+int mtmd_image_preprocessor_muse_glimmer::get_video_max_frames() const {
+    return hparams.video_max_frames;
 }
 
 //
