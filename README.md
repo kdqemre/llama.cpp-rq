@@ -2,7 +2,7 @@
 
 <img width="2160" height="864" alt="RQ banner" src="https://github.com/user-attachments/assets/7020be39-08c7-467e-9772-dfb4822ceeb2" />
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License: MITNCS-1.0](https://img.shields.io/badge/license-MITNCS--1.0-orange.svg)](LICENSE)
 
 **Latest tag:** [`rq-v1.4.2`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.4.2) · **Upstream llama.cpp base:** `055a5ff6d`
 
@@ -122,4 +122,6 @@ Include the model, quant preset, exact command, GPU/compute capability, and the 
 
 ## License and upstream
 
-MIT. Built on [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp); upstream copyright and license notices remain in the source tree. RQ fork changes are maintained at [`kdqemre/llama.cpp-rq`](https://github.com/kdqemre/llama.cpp-rq).
+The RQ fork contributions are licensed under the **MIT + No Closed Source License (MITNCS-1.0)** — see [`LICENSE`](LICENSE). It is a source-available license (not OSI-approved): it grants MIT-style permissions to everyone except Anthropic and OpenAI, their Affiliates, and their models, products, and automated systems. It also reserves text and data mining rights against those parties.
+
+Built on [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp); upstream llama.cpp/ggml files remain under the MIT License, whose copyright and permission notice is reproduced in Part B of [`LICENSE`](LICENSE) and remains in the source tree. Third-party components remain under their respective licenses. RQ fork changes are maintained at [`kdqemre/llama.cpp-rq`](https://github.com/kdqemre/llama.cpp-rq).
