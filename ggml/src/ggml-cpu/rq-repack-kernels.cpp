@@ -228,13 +228,13 @@ static inline __m256i rq_bcast4(const int8_t * p) {
 
 // Unpack one 4-K nibble chunk (8 rows x 2 bytes) into 8 x 4 levels:
 // bytes 4*r .. 4*r+3 = L0,L1,L2,L3 for row r.
-static inline __m256i rq_unpack_qnib(const uint8_t * p, __m256i shuf_idx,
-                                     __m256i m0f, __m256i blend_mask) {
-    __m256i v = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) p));
-    __m256i sh = _mm256_shuffle_epi8(v, shuf_idx);
-    __m256i lo = _mm256_and_si256(sh, m0f);
-    __m256i hi = _mm256_and_si256(_mm256_srli_epi16(sh, 4), m0f);
-    return _mm256_blendv_epi8(lo, hi, blend_mask);
+static inline __m256i rq_unpack_qnib(const uint8_t * p) {
+    // 16 input bytes (8 rows x 2 bytes of nibble pairs) -> 32 output bytes
+    // (8 rows x [L0, L1, L2, L3]). Each word becomes [L_even, L_odd].
+    const __m256i w  = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) p));
+    const __m256i lo = _mm256_and_si256(w, _mm256_set1_epi16(0x000F));
+    const __m256i hi = _mm256_slli_epi16(_mm256_and_si256(w, _mm256_set1_epi16(0x00F0)), 4);
+    return _mm256_or_si256(lo, hi);
 }
 
 // u8 levels (<= 15) * s8 activation, accumulated per 4-byte group.
@@ -280,12 +280,6 @@ static void rq_kernel_avx2(int n, float * s, size_t bs, const void * vx,
     const int block_k = rq_block_k(K);
     const int nb      = n / block_k;
 
-    const __m256i shuf_idx = _mm256_setr_epi8(
-        0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
-        8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
-    const __m256i m0f = _mm256_set1_epi8(0x0F);
-    const __m256i blend_mask = _mm256_set1_epi32(0xFF00FF00);
-
     const uint8_t * yrow[M];
     for (int m = 0; m < M; ++m) {
         yrow[m] = (const uint8_t *) vy + (size_t) m * row_stride;
@@ -308,7 +302,7 @@ static void rq_kernel_avx2(int n, float * s, size_t bs, const void * vx,
                         dot_lo[m] = _mm256_setzero_si256();
                     }
                     for (int c = 0; c < 8; ++c) {
-                        const __m256i w = rq_unpack_qnib(&b.qnib[g * 8 + c][0][0], shuf_idx, m0f, blend_mask);
+                        const __m256i w = rq_unpack_qnib(&b.qnib[g * 8 + c][0][0]);
                         for (int m = 0; m < M; ++m) {
                             const act32 * a = (const act32 *) yrow[m] + l * 8 + g;
                             dot_hi[m] = rq_dpbusd_levels(dot_hi[m], w, rq_bcast4(a->q_hi + 4 * c));
@@ -344,7 +338,7 @@ static void rq_kernel_avx2(int n, float * s, size_t bs, const void * vx,
                         dot_lo[m] = _mm256_setzero_si256();
                     }
                     for (int c = 0; c < 4; ++c) {
-                        const __m256i w = rq_unpack_qnib(&b.qnib[g * 4 + c][0][0], shuf_idx, m0f, blend_mask);
+                        const __m256i w = rq_unpack_qnib(&b.qnib[g * 4 + c][0][0]);
                         for (int m = 0; m < M; ++m) {
                             const act32 * a = (const act32 *) yrow[m] + l * 8 + (g >> 1);
                             const int off = half * 16 + 4 * c;
@@ -380,7 +374,7 @@ static void rq_kernel_avx2(int n, float * s, size_t bs, const void * vx,
                         dot_lo[m] = _mm256_setzero_si256();
                     }
                     for (int c = 0; c < 8; ++c) {
-                        const __m256i w = rq_unpack_qnib(&b.qnib[h * 8 + c][0][0], shuf_idx, m0f, blend_mask);
+                        const __m256i w = rq_unpack_qnib(&b.qnib[h * 8 + c][0][0]);
                         for (int m = 0; m < M; ++m) {
                             const act32 * a = (const act32 *) yrow[m] + l * 2 + h;
                             dot_hi[m] = rq_dpbusd_levels(dot_hi[m], w, rq_bcast4(a->q_hi + 4 * c));
@@ -475,15 +469,16 @@ static void rq8_gemv_rowmajor(int n, float * s, size_t bs, const void * vx,
 
 static void rq8_gemm_rowmajor(int n, float * s, size_t bs, const void * vx,
                               const void * vy, int nr, int nc) {
-    assert(nr % 4 == 0);
+    assert(nr >= 1);
     assert(n % 32 == 0);
     const int nb = n / 32;
     const size_t row_bytes = (size_t) nb * sizeof(rq8_act_block);
 #if defined(__AVX2__)
     for (int y = 0; y < nr; y += 4) {
+        const int m_eff = nr - y < 4 ? nr - y : 4;
         const uint8_t * arow[4];
         for (int m = 0; m < 4; ++m) {
-            arow[m] = (const uint8_t *) vy + (size_t) (y + m) * row_bytes;
+            arow[m] = (const uint8_t *) vy + (size_t) (y + (m < m_eff ? m : 0)) * row_bytes;
         }
         for (int x = 0; x < nc; ++x) {
             const rq8_act_block * w = (const rq8_act_block *) ((const uint8_t *) vx + (size_t) x * row_bytes);
@@ -496,7 +491,7 @@ static void rq8_gemm_rowmajor(int n, float * s, size_t bs, const void * vx,
                 const __m256i wq = _mm256_loadu_si256((const __m256i *) w[l].qs);
                 const __m256i ax = _mm256_sign_epi8(wq, wq);
                 const float dw = rq_half_to_float(w[l].d);
-                for (int m = 0; m < 4; ++m) {
+                for (int m = 0; m < m_eff; ++m) {
                     const rq8_act_block * a = (const rq8_act_block *) arow[m];
                     const __m256i yq = _mm256_loadu_si256((const __m256i *) a[l].qs);
                     const __m256i sy = _mm256_sign_epi8(yq, wq);
@@ -505,7 +500,7 @@ static void rq8_gemm_rowmajor(int n, float * s, size_t bs, const void * vx,
                     *acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), ds, *acc[m]);
                 }
             }
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < m_eff; ++m) {
                 __m128 lo = _mm256_castps256_ps128(*acc[m]);
                 __m128 hi = _mm256_extractf128_ps(*acc[m], 1);
                 __m128 sum = _mm_add_ps(lo, hi);
@@ -541,18 +536,43 @@ static void rq_gemv_dispatch(int n, float * s, size_t bs, const void * vx,
 template <rq_kind K>
 static void rq_gemm_dispatch(int n, float * s, size_t bs, const void * vx,
                              const void * vy, int nr, int nc) {
-    assert(nr % 4 == 0);
+    assert(nr >= 1);
     const size_t row_stride = K == rq_kind::RQ8
         ? rq8_act_row_size(n)
         : (size_t) (n / 32) * sizeof(act32);
-    for (int y = 0; y < nr / 4; ++y) {
-        const uint8_t * yptr = (const uint8_t *) vy + (size_t) y * 4 * row_stride;
-        float * sptr = s + (size_t) y * 4 * bs;
+    int y = 0;
+    for (; y + 4 <= nr; y += 4) {
+        const uint8_t * yptr = (const uint8_t *) vy + (size_t) y * row_stride;
+        float * sptr = s + (size_t) y * bs;
 #if defined(__AVX2__)
         rq_kernel_avx2<K, 4>(n, sptr, bs, vx, yptr, nc, row_stride);
 #else
         rq_kernel_scalar<K, 4>(n, sptr, bs, vx, yptr, nc, row_stride);
 #endif
+    }
+    const int rem = nr - y;
+    if (rem > 0) {
+        const uint8_t * yptr = (const uint8_t *) vy + (size_t) y * row_stride;
+        float * sptr = s + (size_t) y * bs;
+        if (rem == 3) {
+#if defined(__AVX2__)
+            rq_kernel_avx2<K, 3>(n, sptr, bs, vx, yptr, nc, row_stride);
+#else
+            rq_kernel_scalar<K, 3>(n, sptr, bs, vx, yptr, nc, row_stride);
+#endif
+        } else if (rem == 2) {
+#if defined(__AVX2__)
+            rq_kernel_avx2<K, 2>(n, sptr, bs, vx, yptr, nc, row_stride);
+#else
+            rq_kernel_scalar<K, 2>(n, sptr, bs, vx, yptr, nc, row_stride);
+#endif
+        } else {
+#if defined(__AVX2__)
+            rq_kernel_avx2<K, 1>(n, sptr, bs, vx, yptr, nc, row_stride);
+#else
+            rq_kernel_scalar<K, 1>(n, sptr, bs, vx, yptr, nc, row_stride);
+#endif
+        }
     }
 }
 

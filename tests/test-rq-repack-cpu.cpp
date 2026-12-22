@@ -512,11 +512,13 @@ static void test_mul_mat_id(ggml_backend_t be, ggml_backend_buffer_type_t repack
         {  8,  256, 2, 1, 1, false },
         { 16,  512, 3, 2, 4, false },
         {  8, 2048, 4, 2, 1, true  },
+        {  8,  256, 3, 2, 16, false },
     };
     static const Shape rq8_shapes[] = {
         { 512,  256, 2, 1, 1, false },
         { 512,  512, 2, 2, 4, false },
         { 512, 2048, 2, 2, 1, true  },
+        { 512,  256, 2, 2, 16, false },
     };
     static const Shape fp4_shape = { 8, 128, 2, 1, 4, false };
 
@@ -688,6 +690,7 @@ int main(void) {
         fail("CPU backend initialization failed");
         return 1;
     }
+    ggml_backend_cpu_set_n_threads(be, 4);
     ggml_backend_buffer_type_t repack_buft = get_cpu_repack_buft();
     if (!repack_buft) {
         fail("CPU_REPACK buffer type not available");

@@ -10,6 +10,9 @@
 
 #include <cmath>
 #include <cstring>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 extern "C" void quantize_row_q8_0_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 
@@ -123,7 +126,103 @@ static inline int quantize_q8_value(float v, float id) {
     return q;
 }
 
+#if defined(__AVX2__)
+static inline __m256 rq_round_away(__m256 v) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 mag  = _mm256_andnot_ps(sign, v);
+    const __m256 rmag = _mm256_floor_ps(_mm256_add_ps(mag, _mm256_set1_ps(0.5f)));
+    return _mm256_or_ps(rmag, _mm256_and_ps(sign, v));
+}
+
+static inline float rq_max_abs32(const float * p) {
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 m0 = _mm256_and_ps(_mm256_loadu_ps(p +  0), absmask);
+    __m256 m1 = _mm256_and_ps(_mm256_loadu_ps(p +  8), absmask);
+    __m256 m2 = _mm256_and_ps(_mm256_loadu_ps(p + 16), absmask);
+    __m256 m3 = _mm256_and_ps(_mm256_loadu_ps(p + 24), absmask);
+    m0 = _mm256_max_ps(m0, m1);
+    m2 = _mm256_max_ps(m2, m3);
+    m0 = _mm256_max_ps(m0, m2);
+    __m128 lo = _mm256_castps256_ps128(m0);
+    __m128 hi = _mm256_extractf128_ps(m0, 1);
+    lo = _mm_max_ps(lo, hi);
+    lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
+    __m128 sh = _mm_shuffle_ps(lo, lo, 1);
+    lo = _mm_max_ss(lo, sh);
+    return _mm_cvtss_f32(lo);
+}
+
+static inline int32_t rq_hsum_i32(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+
+static inline __m256i rq_quant8_avx2(const float * src, float id, float d, int8_t * qdst, float * residual) {
+    const __m256 v = _mm256_loadu_ps(src);
+    const __m256 s = _mm256_mul_ps(v, _mm256_set1_ps(id));
+    const __m256 r = rq_round_away(s);
+    __m256i q = _mm256_cvttps_epi32(r);
+    q = _mm256_min_epi32(q, _mm256_set1_epi32(127));
+    q = _mm256_max_epi32(q, _mm256_set1_epi32(-127));
+
+    const __m128i lo = _mm256_castsi256_si128(q);
+    const __m128i hi = _mm256_extracti128_si256(q, 1);
+    const __m128i p16 = _mm_packs_epi32(lo, hi);
+    const __m128i p8  = _mm_packs_epi16(p16, p16);
+    _mm_storel_epi64((__m128i *) qdst, p8);
+
+    if (residual != nullptr) {
+        const __m256 fq = _mm256_cvtepi32_ps(q);
+        const __m256 res = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_set1_ps(d), fq));
+        _mm256_storeu_ps(residual, res);
+    }
+    return q;
+}
+
+static inline void quantize_act32_block_avx2(const float * x, act32 * out) {
+    const float amax_hi = rq_max_abs32(x);
+    const float d_hi = amax_hi / 127.0f;
+    const float id_hi = d_hi != 0.0f ? 1.0f / d_hi : 0.0f;
+
+    float res[32];
+    __m256i sh0 = _mm256_setzero_si256();
+    __m256i sh1 = _mm256_setzero_si256();
+
+    for (int j = 0; j < 32; j += 8) {
+        const __m256i q = rq_quant8_avx2(x + j, id_hi, d_hi, out->q_hi + j, res + j);
+        if (j < 16) sh0 = _mm256_add_epi32(sh0, q);
+        else        sh1 = _mm256_add_epi32(sh1, q);
+    }
+
+    const float amax_lo = rq_max_abs32(res);
+    const float d_lo = amax_lo / 127.0f;
+    const float id_lo = d_lo != 0.0f ? 1.0f / d_lo : 0.0f;
+
+    __m256i sl0 = _mm256_setzero_si256();
+    __m256i sl1 = _mm256_setzero_si256();
+    for (int j = 0; j < 32; j += 8) {
+        const __m256i q = rq_quant8_avx2(res + j, id_lo, d_lo, out->q_lo + j, nullptr);
+        if (j < 16) sl0 = _mm256_add_epi32(sl0, q);
+        else        sl1 = _mm256_add_epi32(sl1, q);
+    }
+    out->d_hi = d_hi;
+    out->d_lo = d_lo;
+    out->sum_hi[0] = rq_hsum_i32(sh0);
+    out->sum_hi[1] = rq_hsum_i32(sh1);
+    out->sum_lo[0] = rq_hsum_i32(sl0);
+    out->sum_lo[1] = rq_hsum_i32(sl1);
+}
+#endif
+
 static inline void quantize_act32_block(const float * x, act32 * out) {
+#if defined(__AVX2__)
+    quantize_act32_block_avx2(x, out);
+    return;
+#endif
     float amax_hi = 0.0f;
     for (int j = 0; j < 32; ++j) {
         const float a = fabsf(x[j]);

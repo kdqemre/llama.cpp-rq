@@ -4598,6 +4598,22 @@ struct repack_act_default {
     static size_t batch_offset(int64_t, int64_t, int64_t nb02, int64_t i02) { return (size_t) i02 * nb02; }
 };
 
+template <typename T>
+struct is_rq_repack_tag : std::false_type {};
+template <> struct is_rq_repack_tag<rq_repack::rq2x8_tag>    : std::true_type {};
+template <> struct is_rq_repack_tag<rq_repack::rq3x8_tag>    : std::true_type {};
+template <> struct is_rq_repack_tag<rq_repack::rq4x8_tag>    : std::true_type {};
+template <> struct is_rq_repack_tag<rq_repack::rq3p16x8_tag> : std::true_type {};
+template <> struct is_rq_repack_tag<rq_repack::rqfp4x8_tag>  : std::true_type {};
+template <> struct is_rq_repack_tag<rq_repack::rq8x8_tag>    : std::true_type {};
+
+struct rq_mmid_task {
+    int32_t cur_a;
+    int32_t ir1;
+    int32_t m_eff;
+    int32_t pad;
+};
+
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
@@ -4626,6 +4642,11 @@ class tensor_traits : public tensor_traits_base {
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
 
                     size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
+                    if constexpr (is_rq_repack_tag<BLOC_TYPE>::value) {
+                        const int64_t n_ids_total = op->src[2] ? ggml_nelements(op->src[2]) : 0;
+                        size += (size_t) n_ids_total * sizeof(rq_mmid_task);
+                        size = GGML_PAD(size, sizeof(int64_t));
+                    }
 
                     return true;
                 }
@@ -4876,10 +4897,16 @@ class tensor_traits : public tensor_traits_base {
             int32_t i2;
         };
 
-        GGML_ASSERT(params->wsize >=
-                (GGML_PAD(nbw3, sizeof(int64_t)) +
-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping))
-                );
+        constexpr bool is_rq_repack = is_rq_repack_tag<BLOC_TYPE>::value;
+        const bool use_rq_dynamic = is_rq_repack && (ne12 * ids->ne[0] >= nth);
+
+        size_t required_wsize =
+            GGML_PAD(nbw3, sizeof(int64_t)) +
+            n_as * (ne12 + 1) * sizeof(mmid_row_mapping);
+        if constexpr (is_rq_repack) {
+            required_wsize += (size_t) n_ids * ne12 * sizeof(rq_mmid_task);
+        }
+        GGML_ASSERT(params->wsize >= required_wsize);
 
         auto * wdata          = (char *)params->wdata;
         auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
@@ -4887,14 +4914,22 @@ class tensor_traits : public tensor_traits_base {
         // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
+        rq_mmid_task * rq_tasks = nullptr;
+        if constexpr (is_rq_repack) {
+            rq_tasks = (rq_mmid_task *) (matrix_rows + (size_t) n_as * ne12);
+        }
 
         // src1: float32 => param type
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                ACT::from_float((const float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
-                                (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
-                                ne10);
-            }
+        // Flatten (token, expert-slot) rows so all threads participate in prefill.
+        // For MoE prefill ne11 is typically 1, so splitting only on i11 left every
+        // activation row of the prompt to thread 0.
+        const int64_t n_src1_rows = ne12 * ne11;
+        for (int64_t ir = ith; ir < n_src1_rows; ir += nth) {
+            const int64_t i12 = ir / ne11;
+            const int64_t i11 = ir - i12 * ne11;
+            ACT::from_float((const float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
+                            (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
+                            ne10);
         }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
@@ -4920,9 +4955,83 @@ class tensor_traits : public tensor_traits_base {
                     matrix_row_counts[i02] += 1;
                 }
             }
+            if constexpr (is_rq_repack) {
+                if (use_rq_dynamic) {
+                    int64_t nt = 0;
+                    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                        const int64_t cne1 = matrix_row_counts[cur_a];
+                        for (int64_t ir1 = 0; ir1 < cne1; ir1 += 4) {
+                            rq_tasks[nt++] = {
+                                (int32_t) cur_a,
+                                (int32_t) ir1,
+                                (int32_t) MIN((int64_t) 4, cne1 - ir1),
+                                0
+                            };
+                        }
+                    }
+                    ggml_threadpool_chunk_set(params->threadpool, nth);
+                }
+            }
         }
 
         ggml_barrier(params->threadpool);
+
+        if constexpr (is_rq_repack) {
+            if (use_rq_dynamic) {
+                int64_t n_rq_tasks = 0;
+                for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                    n_rq_tasks += (matrix_row_counts[cur_a] + 3) / 4;
+                }
+
+                const size_t act_row_bytes = ACT::row_size(ne10);
+                thread_local std::vector<uint8_t> act4;
+                thread_local std::vector<float>   out4;
+                if (act4.size() < 4 * act_row_bytes) {
+                    act4.resize(4 * act_row_bytes);
+                }
+                if (out4.size() < 4 * (size_t) ne01) {
+                    out4.resize(4 * (size_t) ne01);
+                }
+
+                for (int64_t task_id = ith; task_id < n_rq_tasks; task_id = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                    const rq_mmid_task task = rq_tasks[task_id];
+                    const int cur_a = task.cur_a;
+                    const int64_t ir1 = task.ir1;
+                    const int m_eff = task.m_eff;
+                    const auto * src0_cur = (const char *) src0->data + ACT::batch_offset(ne10, ne01, nb02, cur_a);
+                    const auto * src0_rows = src0_cur + ACT::row_offset(ne00, nb01, 0);
+
+                    if (m_eff == 1) {
+                        const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                        const int id = row_mapping.i1;
+                        const int64_t i11 = id % ne11;
+                        const int64_t i12 = row_mapping.i2;
+                        const char * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+                        gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)), ne01,
+                            src0_rows, src1_col, 1, (int) ne01);
+                        continue;
+                    }
+
+                    for (int m = 0; m < m_eff; ++m) {
+                        const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                        const int64_t i11 = row_mapping.i1 % ne11;
+                        const int64_t i12 = row_mapping.i2;
+                        memcpy(act4.data() + (size_t) m * act_row_bytes,
+                               (const char *) wdata + (i11 * nbw1 + i12 * nbw2), act_row_bytes);
+                    }
+                    gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, out4.data(), (size_t) ne01,
+                        src0_rows, act4.data(), m_eff, (int) ne01);
+                    for (int m = 0; m < m_eff; ++m) {
+                        const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                        float * dst_col = (float *) ((char *) dst->data + (row_mapping.i1 * nb1 + row_mapping.i2 * nb2));
+                        memcpy(dst_col, out4.data() + (size_t) m * ne01, (size_t) ne01 * sizeof(float));
+                    }
+                }
+                return;
+            }
+        }
 
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -5002,6 +5111,62 @@ class tensor_traits : public tensor_traits_base {
                     gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
                         ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)) + src0_cur_start, ne01,
                         src0_cur + ACT::row_offset(ne00, nb01, src0_cur_start), src1_col, 1, (int) ncols);
+                }
+            } else if constexpr (
+                std::is_same_v<BLOC_TYPE, rq_repack::rq2x8_tag> ||
+                std::is_same_v<BLOC_TYPE, rq_repack::rq3x8_tag> ||
+                std::is_same_v<BLOC_TYPE, rq_repack::rq4x8_tag> ||
+                std::is_same_v<BLOC_TYPE, rq_repack::rq3p16x8_tag> ||
+                std::is_same_v<BLOC_TYPE, rq_repack::rqfp4x8_tag> ||
+                std::is_same_v<BLOC_TYPE, rq_repack::rq8x8_tag>) {
+                int ir1 = 0;
+                if (nr1 >= 4 && ncols % NB_COLS == 0) {
+                    const size_t act_row_bytes = ACT::row_size(ne10);
+                    thread_local std::vector<uint8_t> act4;
+                    thread_local std::vector<float>   out4;
+                    if (act4.size() < 4 * act_row_bytes) {
+                        act4.resize(4 * act_row_bytes);
+                    }
+                    if (out4.size() < 4 * (size_t) ncols) {
+                        out4.resize(4 * (size_t) ncols);
+                    }
+
+                    for (; ir1 + 3 < nr1; ir1 += 4) {
+                        for (int m = 0; m < 4; ++m) {
+                            const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                            const int64_t i11 = row_mapping.i1 % ne11;
+                            const int64_t i12 = row_mapping.i2;
+                            memcpy(act4.data() + (size_t) m * act_row_bytes,
+                                   (const char *) wdata + (i11 * nbw1 + i12 * nbw2), act_row_bytes);
+                        }
+                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, out4.data(), (size_t) ncols,
+                            src0_cur + ACT::row_offset(ne00, nb01, src0_cur_start),
+                            act4.data(), 4, (int) ncols);
+                        for (int m = 0; m < 4; ++m) {
+                            const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                            float * dst_col = (float *) ((char *) dst->data + (row_mapping.i1 * nb1 + row_mapping.i2 * nb2));
+                            memcpy(dst_col + src0_cur_start, out4.data() + (size_t) m * ncols,
+                                   (size_t) ncols * sizeof(float));
+                        }
+                    }
+                }
+                for (; ir1 < nr1; ++ir1) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+
+                    const int id = row_mapping.i1;  // selected expert index
+
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = row_mapping.i2;  // row index in src1
+
+                    const int64_t i1 = id;               // selected expert index
+                    const int64_t i2 = i12;              // row
+
+                    const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
+                        src0_cur + ACT::row_offset(ne00, nb01, src0_cur_start), src1_col, 1, src0_cur_end - src0_cur_start);
                 }
             } else {
                 for (int ir1 = 0; ir1 < nr1; ir1++) {
