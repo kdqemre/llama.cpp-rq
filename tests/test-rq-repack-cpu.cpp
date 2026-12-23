@@ -117,6 +117,149 @@ static bool set_rq_test_signs() {
     return ok;
 }
 
+static void ref_rht_forward(const float * in, float * out, const float signs[32]) {
+    for (int i = 0; i < 32; ++i) {
+        out[i] = in[i] * signs[i];
+    }
+    for (int step = 1; step < 32; step <<= 1) {
+        for (int i = 0; i < 32; i += step << 1) {
+            for (int j = i; j < i + step; ++j) {
+                const float a = out[j];
+                const float b = out[j + step];
+                out[j]        = a + b;
+                out[j + step] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / std::sqrt(32.0f);
+    for (int i = 0; i < 32; ++i) {
+        out[i] *= norm;
+    }
+}
+
+static void ref_inv_rht(const float * in, float * out, const float signs[32]) {
+    float t[32];
+    std::memcpy(t, in, sizeof(t));
+    for (int step = 1; step < 32; step <<= 1) {
+        for (int i = 0; i < 32; i += step << 1) {
+            for (int j = i; j < i + step; ++j) {
+                const float a = t[j];
+                const float b = t[j + step];
+                t[j]        = a + b;
+                t[j + step] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / std::sqrt(32.0f);
+    for (int i = 0; i < 32; ++i) {
+        out[i] = t[i] * norm * signs[i];
+    }
+}
+
+static void ref_quantize_act32_block(const float * x, rq_repack::act32 * out, bool fused_residual) {
+    float res[32];
+    int32_t sum_hi[2] = { 0, 0 };
+    int32_t sum_lo[2] = { 0, 0 };
+    float amax_hi = 0.0f;
+    for (int j = 0; j < 32; ++j) amax_hi = std::max(amax_hi, std::fabs(x[j]));
+    const float d_hi = amax_hi / 127.0f;
+    const float id_hi = d_hi != 0.0f ? 1.0f / d_hi : 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        int q = (int) std::roundf(x[j] * id_hi);
+        q = std::max(-127, std::min(127, q));
+        out->q_hi[j] = (int8_t) q;
+        sum_hi[j >> 4] += q;
+        res[j] = fused_residual ? std::fmaf(-d_hi, (float) q, x[j]) : (x[j] - d_hi * (float) q);
+    }
+    float amax_lo = 0.0f;
+    for (int j = 0; j < 32; ++j) amax_lo = std::max(amax_lo, std::fabs(res[j]));
+    const float d_lo = amax_lo / 127.0f;
+    const float id_lo = d_lo != 0.0f ? 1.0f / d_lo : 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        int q = (int) std::roundf(res[j] * id_lo);
+        q = std::max(-127, std::min(127, q));
+        out->q_lo[j] = (int8_t) q;
+        sum_lo[j >> 4] += q;
+    }
+    out->d_hi = d_hi;
+    out->d_lo = d_lo;
+    out->sum_hi[0] = sum_hi[0];
+    out->sum_hi[1] = sum_hi[1];
+    out->sum_lo[0] = sum_lo[0];
+    out->sum_lo[1] = sum_lo[1];
+}
+
+static bool act32_equal(const rq_repack::act32 & a, const rq_repack::act32 & b) {
+    return a.d_hi == b.d_hi &&
+           a.d_lo == b.d_lo &&
+           std::memcmp(a.q_hi, b.q_hi, sizeof(a.q_hi)) == 0 &&
+           std::memcmp(a.q_lo, b.q_lo, sizeof(a.q_lo)) == 0 &&
+           a.sum_hi[0] == b.sum_hi[0] &&
+           a.sum_hi[1] == b.sum_hi[1] &&
+           a.sum_lo[0] == b.sum_lo[0] &&
+           a.sum_lo[1] == b.sum_lo[1];
+}
+
+static void test_act32_quantizer_parity() {
+    const enum ggml_type types[] = { GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4 };
+    for (enum ggml_type type : types) {
+        float signs[32];
+        if (!ggml_rq_get_signs(type, signs)) {
+            fail("act32 parity: missing signs");
+            continue;
+        }
+
+        std::vector<std::vector<float>> inputs;
+        for (uint32_t seed = 0x51A00000u; seed < 0x51A00004u; ++seed) {
+            inputs.push_back(random_vec(32, seed));
+        }
+        {
+            std::vector<float> v(32, 0.0f); v[0] = 1.0f; inputs.push_back(v);
+        }
+        {
+            std::vector<float> v(32, 0.0f); v[31] = -2.5f; inputs.push_back(v);
+        }
+        {
+            std::vector<float> v(32);
+            for (int i = 0; i < 32; ++i) v[i] = (i & 1) ? -1.0f : 1.0f;
+            inputs.push_back(v);
+        }
+        // Inverse-RHT rows whose rotated coordinates straddle half-integer
+        // quantization boundaries; verifies exact round-away-from-zero parity.
+        for (int k = 0; k < 4; ++k) {
+            float rot[32] = { 0 };
+            rot[0] = 1.0f;
+            rot[1] = std::nextafter((k + 0.5f) / 127.0f, 0.0f);
+            std::vector<float> x(32);
+            ref_inv_rht(rot, x.data(), signs);
+            inputs.push_back(x);
+        }
+
+        for (size_t idx = 0; idx < inputs.size(); ++idx) {
+            const float * x = inputs[idx].data();
+            float rot[32];
+            ref_rht_forward(x, rot, signs);
+            rq_repack::act32 expected_fma;
+            rq_repack::act32 expected_sep;
+            std::memset(&expected_fma, 0, sizeof(expected_fma));
+            std::memset(&expected_sep, 0, sizeof(expected_sep));
+            ref_quantize_act32_block(rot, &expected_fma, true);
+            ref_quantize_act32_block(rot, &expected_sep, false);
+
+            rq_repack::act32 actual;
+            std::memset(&actual, 0, sizeof(actual));
+            rq_repack::quantize_act32_row(type, x, &actual, 32);
+
+            if (!act32_equal(actual, expected_fma) && !act32_equal(actual, expected_sep)) {
+                fail("act32 quantizer scalar/AVX2 parity mismatch type=" +
+                     std::string(ggml_type_name(type)) + " row=" + std::to_string(idx) +
+                     " d_hi=" + std::to_string(actual.d_hi) + "/" + std::to_string(expected_sep.d_hi) +
+                     " d_lo=" + std::to_string(actual.d_lo) + "/" + std::to_string(expected_sep.d_lo));
+            }
+        }
+    }
+}
+
 static size_t expected_packed_bytes(enum ggml_type type, int64_t rows, int64_t k) {
     const size_t row_tiles = (size_t) ((rows + 7) / 8);
     switch (type) {
@@ -703,6 +846,8 @@ int main(void) {
                 ggml_cpu_has_avx2() ? "yes" : "no; raw CPU fallback");
 
     test_alloc_sizes(repack_buft);
+
+    test_act32_quantizer_parity();
 
     const struct {
         enum ggml_type type;

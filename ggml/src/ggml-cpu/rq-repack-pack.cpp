@@ -128,10 +128,17 @@ static inline int quantize_q8_value(float v, float id) {
 
 #if defined(__AVX2__)
 static inline __m256 rq_round_away(__m256 v) {
-    const __m256 sign = _mm256_set1_ps(-0.0f);
-    const __m256 mag  = _mm256_andnot_ps(sign, v);
-    const __m256 rmag = _mm256_floor_ps(_mm256_add_ps(mag, _mm256_set1_ps(0.5f)));
-    return _mm256_or_ps(rmag, _mm256_and_ps(sign, v));
+    // Match scalar roundf() exactly: round to nearest integer, ties away from
+    // zero.  floor(|v| + 0.5) is not exact: adding 0.5 in FP32 can round a
+    // value just below a half-integer up to the next integer before floor().
+    const __m256 t     = _mm256_round_ps(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 frac  = _mm256_sub_ps(v, t);
+    const __m256 pos   = _mm256_cmp_ps(frac, _mm256_set1_ps(0.5f), _CMP_GE_OQ);
+    const __m256 neg   = _mm256_cmp_ps(frac, _mm256_set1_ps(-0.5f), _CMP_LE_OQ);
+    const __m256 adj   = _mm256_add_ps(
+        _mm256_and_ps(pos,  _mm256_set1_ps(1.0f)),
+        _mm256_and_ps(neg,  _mm256_set1_ps(-1.0f)));
+    return _mm256_add_ps(t, adj);
 }
 
 static inline float rq_max_abs32(const float * p) {
@@ -177,7 +184,11 @@ static inline __m256i rq_quant8_avx2(const float * src, float id, float d, int8_
 
     if (residual != nullptr) {
         const __m256 fq = _mm256_cvtepi32_ps(q);
+#if defined(__FMA__)
+        const __m256 res = _mm256_fnmadd_ps(_mm256_set1_ps(d), fq, v);
+#else
         const __m256 res = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_set1_ps(d), fq));
+#endif
         _mm256_storeu_ps(residual, res);
     }
     return q;
@@ -237,7 +248,11 @@ static inline void quantize_act32_block(const float * x, act32 * out) {
         const int q = quantize_q8_value(x[j], id_hi);
         out->q_hi[j] = (int8_t) q;
         sum_hi[j >> 4] += q;
+#if defined(__FMA__)
+        res[j] = std::fmaf(-d_hi, (float) q, x[j]);
+#else
         res[j] = x[j] - d_hi * (float) q;
+#endif
     }
 
     float amax_lo = 0.0f;
