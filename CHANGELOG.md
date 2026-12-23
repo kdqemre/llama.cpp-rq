@@ -2,6 +2,30 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.5.0] - 2026-12-23
+
+### Added
+
+- RQ-series CPU repack with AVX-VNNI kernels (`--repack` / `GGML_RQ_REPACK=1`), covering RQ2, RQ3, RQ4, RQ3P16, and RQFP4 with batched token paths and CPU/CUDA parity coverage.
+
+### Changed
+
+- RQ CPU_REPACK MoE prefill: flatten activation quantization across all token/slot rows, use dynamic threadpool work stealing for batched expert/token tasks, batch routed GEMM with M=1/2/3/4 tails, and reduce nibble-unpack instruction pressure.
+
+### Fixed
+
+- Match scalar `roundf()` half-away-from-zero semantics in AVX2 act32 quantization and keep FMA residual paths consistent between scalar and AVX2 implementations; add scalar/AVX2 parity coverage across all five RQ act32 formats.
+
+### Validation
+
+- CUDA RQ/quantize CTest suite: 8/8 passed; scalar x86-64 fallback: 2/2 passed with no `vpdpbusd`/FMA instructions emitted.
+- Qwen4-35B-A3B RQ4_K_L CPU-MoE: 19-prompt suite preserves 16/19 with the same failed prompts; NemoChonk RQ8-MXFP4 hybrid greedy output is byte-identical to the previous patched release.
+- Qwen4 KLD (6 cells): 5/6 unchanged; EN b8 changes only at two corrected activation half-boundaries (±0.49999997), with mean/max/PPL improving and p99.9 moving 2.913→3.125.
+
+### Compatibility
+
+- GGUF format, enum IDs, and file-type IDs are unchanged; upstream base remains `055a5ff6d`.
+
 ## [rq-v1.4.2] - 2026-12-20
 
 ### Fixed
