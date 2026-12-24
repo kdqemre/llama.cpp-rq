@@ -2,6 +2,27 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.6.0] - 2026-12-24
+
+### Added
+
+- Native RQ6 (`GGML_TYPE_RQ6 = 154`, `LLAMA_FTYPE_MOSTLY_RQ6_K_L = 151`): rotated WHT-32 signed-basis 6-bit quantization over Q6_K blocks (`210 B / 256`), with CPU/CUDA quantize/dequantize, MMVQ/MMQ, fused activation prep, GET_ROWS, and AVX-VNNI CPU repack support.
+- README format table now documents RQ6.
+
+### Changed
+
+- RQ6 speed closure: compact 8-row raw Q6_K CPU repack, AVX2 SIMD activation rotation with vectorized amax/bsums, hybrid CPU_REPACK selection fix, decode-only norm/attention scratch fusion, and RQ6 MMQ activation cache plus fused gate/up+GLU prefill path.
+- RQ6 validation: dense 0.8B/3B greedy outputs remain byte-identical to pre-fusion RQ6; paired CPU/GPU/hybrid prefill and decode speedups are positive across the measured modes.
+
+### Validation
+
+- `test-rq-repack-cpu`, `test-rq6-cuda`, and `test-quantize-fns`: 3/3 PASS; scalar fallback build remains valid.
+- Qwen4-35B-A3B production M1 RQ6 vs matched Q6_K KLD (EN/TR/OOD, b512): RQ6 mean/p99/p99.9 KLD lower on all three corpora; OOD max is slightly higher; PPL is mixed (+0.09–1.37%).
+
+### Compatibility
+
+- Existing GGUF format and all existing RQ enum/file-type IDs are unchanged; new RQ6 IDs are isolated; upstream base remains `055a5ff6d`.
+
 ## [rq-v1.5.0] - 2026-12-23
 
 ### Added
