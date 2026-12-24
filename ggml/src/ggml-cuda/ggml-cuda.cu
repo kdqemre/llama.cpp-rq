@@ -897,26 +897,9 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
-    // Preallocate the small RQ6 activation caches during backend/context creation
-    // so the first prompt/decode does not pay cudaMalloc/cudaFree synchronization.
-    if (cudaSetDevice(device) == cudaSuccess) {
-        constexpr size_t prep_bytes = 8u << 20;
-        constexpr size_t mmq_bytes  = 16u << 20;
-        if (cudaMalloc(&rq6_prep_cache_data, prep_bytes) == cudaSuccess) {
-            rq6_prep_cache_size = prep_bytes;
-        } else {
-            rq6_prep_cache_data = nullptr;
-            rq6_prep_cache_size = 0;
-            (void) cudaGetLastError();
-        }
-        if (cudaMalloc(&rq6_mmq_cache_data, mmq_bytes) == cudaSuccess) {
-            rq6_mmq_cache_size = mmq_bytes;
-        } else {
-            rq6_mmq_cache_data = nullptr;
-            rq6_mmq_cache_size = 0;
-            (void) cudaGetLastError();
-        }
-    }
+    // RQ6 aktivasyon önbellekleri artık tembel (lazy) ayrılır; böylece RQ6 içermeyen
+    // modellerde bağlam başına 24 MiB VRAM boşa harcanmaz. İlk RQ6 çağrısında
+    // (CUDA Graph kaydı öncesindeki ısınma sırasında) tek seferde ayrılır.
 }
 
 #ifdef USE_CUDA_GRAPH

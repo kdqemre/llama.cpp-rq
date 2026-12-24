@@ -333,7 +333,8 @@ void ggml_cuda_mul_mat_q(
             const char * e = getenv("GGML_CUDA_RQ6_MMQ_CACHE");
             return e == nullptr || strcmp(e, "0") != 0;
         }();
-        if (rq6_mmq_cache_enabled && rq6_rot && !use_native_fp4) {
+        // Eşzamanlı akış yarışını önlemek için önbelleği yalnızca ana akışta (curr_stream_no == 0) kullan.
+        if (rq6_mmq_cache_enabled && rq6_rot && !use_native_fp4 && ctx.curr_stream_no == 0) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -361,8 +362,10 @@ void ggml_cuda_mul_mat_q(
                             ctx.rq6_mmq_cache_data = nullptr;
                             ctx.rq6_mmq_cache_size = 0;
                         }
-                        CUDA_CHECK(cudaMalloc(&ctx.rq6_mmq_cache_data, nbytes_src1_q8_1));
-                        ctx.rq6_mmq_cache_size = nbytes_src1_q8_1;
+                        // İlk RQ6 MMQ kullanımında en az 16 MiB ayırarak tekrarlı yeniden tahsisi önle.
+                        const size_t alloc_bytes = nbytes_src1_q8_1 < (16u << 20) ? (size_t) (16u << 20) : nbytes_src1_q8_1;
+                        CUDA_CHECK(cudaMalloc(&ctx.rq6_mmq_cache_data, alloc_bytes));
+                        ctx.rq6_mmq_cache_size = alloc_bytes;
                         can_cache = true;
                     }
                 }

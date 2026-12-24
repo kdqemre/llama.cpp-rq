@@ -119,6 +119,10 @@ block_q8_1 * ggml_cuda_rq6_prep_act_q8_cached(
         const float * x,
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
+    // Eşzamanlı akışlarda tekil önbellek tamponuna yarış (race) oluşmaması için yalnızca ana akışta kullan.
+    if (ctx.curr_stream_no != 0) {
+        return nullptr;
+    }
     const ggml_cuda_rq6_prep_key key = {
         ctx.rq6_prep_generation, stream, (const void *) x,
         ne00, s01, s02, s03, ne0, ne1, ne2, ne3,
@@ -142,8 +146,10 @@ block_q8_1 * ggml_cuda_rq6_prep_act_q8_cached(
             ctx.rq6_prep_cache_data = nullptr;
             ctx.rq6_prep_cache_size = 0;
         }
-        CUDA_CHECK(cudaMalloc(&ctx.rq6_prep_cache_data, nbytes));
-        ctx.rq6_prep_cache_size = nbytes;
+        // İlk RQ6 kullanımında en az 8 MiB ayırarak sonraki adımlarda yeniden tahsis maliyeti ödenmesini önle.
+        const size_t alloc_bytes = nbytes < (8u << 20) ? (size_t) (8u << 20) : nbytes;
+        CUDA_CHECK(cudaMalloc(&ctx.rq6_prep_cache_data, alloc_bytes));
+        ctx.rq6_prep_cache_size = alloc_bytes;
     }
 
     ggml_cuda_rq6_prep_act_q8(x, (block_q8_1 *) ctx.rq6_prep_cache_data,

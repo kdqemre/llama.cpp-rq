@@ -832,6 +832,65 @@ static void test_sign_rotation(ggml_backend_t be, ggml_backend_buffer_type_t rep
     report_compare(label, out_ref, out_rep, nmse_tol_for(type), max_rel_tol_for(type));
 }
 
+// RQ6 CPU AVX2 aktivasyon yolunu (quantize_row_q8_K_rq6_rot) ve tiled.cpp
+// paylaşımlı aktivasyon önbelleğini doğrudan F32 ters-WHT referansıyla doğrular.
+static void test_rq6_cpu_f32_ref_parity(ggml_backend_t be) {
+    const int64_t k = 512;
+    const int64_t m = 32;
+    const int64_t tokens_list[] = { 1, 8, 16 };
+    const struct ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_RQ6);
+    GGML_ASSERT(tr && tr->to_float);
+
+    for (int64_t n : tokens_list) {
+        std::vector<float> w1 = random_vec((size_t) (m * k), 0x61000000u + (uint32_t) n);
+        std::vector<float> w2 = random_vec((size_t) (m * k), 0x62000000u + (uint32_t) n);
+        std::vector<float> x  = random_vec((size_t) (k * n), 0x63000000u + (uint32_t) n);
+        std::vector<uint8_t> q1, q2;
+        if (!quantize_matrix(GGML_TYPE_RQ6, w1, m, k, q1)) return;
+        if (!quantize_matrix(GGML_TYPE_RQ6, w2, m, k, q2)) return;
+
+        // Referans: ağırlıkları dequantize_row_rq6 ile F32'ye açıp tam F32 matmul hesapla.
+        std::vector<float> dq1((size_t) (m * k)), dq2((size_t) (m * k));
+        tr->to_float(q1.data(), dq1.data(), m * k);
+        tr->to_float(q2.data(), dq2.data(), m * k);
+        std::vector<float> ref((size_t) (m * n), 0.0f);
+        for (int64_t t = 0; t < n; ++t) {
+            for (int64_t r = 0; r < m; ++r) {
+                double acc = 0.0;
+                for (int64_t c = 0; c < k; ++c) {
+                    acc += ((double) dq1[(size_t) (r * k + c)] + (double) dq2[(size_t) (r * k + c)]) *
+                           (double) x[(size_t) (t * k + c)];
+                }
+                ref[(size_t) (t * m + r)] = (float) acc;
+            }
+        }
+
+        // Aynı x aktivasyonuyla ardışık 2 RQ6 MUL_MAT (g_rq6_act_cache isabet testi).
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * tw1 = ggml_new_tensor_2d(ctx, GGML_TYPE_RQ6, k, m);
+        ggml_tensor * tw2 = ggml_new_tensor_2d(ctx, GGML_TYPE_RQ6, k, m);
+        ggml_tensor * tx  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * y1  = ggml_mul_mat(ctx, tw1, tx);
+        ggml_tensor * y2  = ggml_mul_mat(ctx, tw2, tx);
+        ggml_tensor * out = ggml_add(ctx, y1, y2);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        GGML_ASSERT(buf);
+        ggml_backend_tensor_set(tw1, q1.data(), 0, q1.size());
+        ggml_backend_tensor_set(tw2, q2.data(), 0, q2.size());
+        ggml_backend_tensor_set(tx,  x.data(),  0, x.size() * sizeof(float));
+        GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+        std::vector<float> got((size_t) (m * n));
+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        report_compare("rq6 CPU AVX2+cache vs F32-ref n=" + std::to_string(n), ref, got, 1e-4, 5e-2);
+    }
+}
+
 int main(void) {
     enable_rq_repack_env();
     const bool signs_ok = set_rq_test_signs();
@@ -857,6 +916,7 @@ int main(void) {
     test_alloc_sizes(repack_buft);
 
     test_act32_quantizer_parity();
+    test_rq6_cpu_f32_ref_parity(be);
 
     const struct {
         enum ggml_type type;

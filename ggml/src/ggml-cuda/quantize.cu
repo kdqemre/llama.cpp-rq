@@ -783,24 +783,36 @@ void quantize_row_q8_1_cuda(
     });
 }
 
-static uint32_t quantize_rq_sign_mask(bool rq3_signs, bool rq2_signs, bool rq6_signs) {
-    struct masks_t { uint32_t mask4, mask6, mask3, mask2; };
-    static const masks_t masks = []() {
-        masks_t m = {0, 0, 0, 0};
-        float h4[32], h6[32], h3[32], h2[32];
-        ggml_rq_get_signs(GGML_TYPE_RQ4, h4);
-        ggml_rq_get_signs(GGML_TYPE_RQ6, h6);
-        ggml_rq_get_signs(GGML_TYPE_RQ3, h3);
-        ggml_rq_get_signs(GGML_TYPE_RQ2, h2);
+// Yalnızca istenen RQ slotunun işaret maskesini tembel olarak çöz; kullanılmayan
+// diğer slotları erken kilitleme (in_use = true).
+static uint32_t quantize_rq_load_sign_mask(enum ggml_type type) {
+    uint32_t mask = 0;
+    float h[32];
+    if (ggml_rq_get_signs(type, h)) {
         for (int i = 0; i < 32; ++i) {
-            if (h4[i] >= 0.0f) m.mask4 |= (1u << i);
-            if (h6[i] >= 0.0f) m.mask6 |= (1u << i);
-            if (h3[i] >= 0.0f) m.mask3 |= (1u << i);
-            if (h2[i] >= 0.0f) m.mask2 |= (1u << i);
+            if (h[i] >= 0.0f) {
+                mask |= (1u << i);
+            }
         }
-        return m;
-    }();
-    return rq6_signs ? masks.mask6 : (rq3_signs ? masks.mask3 : (rq2_signs ? masks.mask2 : masks.mask4));
+    }
+    return mask;
+}
+
+static uint32_t quantize_rq_sign_mask(bool rq3_signs, bool rq2_signs, bool rq6_signs) {
+    if (rq6_signs) {
+        static const uint32_t mask6 = quantize_rq_load_sign_mask(GGML_TYPE_RQ6);
+        return mask6;
+    }
+    if (rq3_signs) {
+        static const uint32_t mask3 = quantize_rq_load_sign_mask(GGML_TYPE_RQ3);
+        return mask3;
+    }
+    if (rq2_signs) {
+        static const uint32_t mask2 = quantize_rq_load_sign_mask(GGML_TYPE_RQ2);
+        return mask2;
+    }
+    static const uint32_t mask4 = quantize_rq_load_sign_mask(GGML_TYPE_RQ4);
+    return mask4;
 }
 
 template <typename src_t>
@@ -1511,9 +1523,10 @@ static void quantize_scatter_mmq_q8_1_cuda(
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
     const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs, rq6_signs) : 0u;
     if (rq4_rotate) {
+        // RQ6 scatter çağrısında gereksiz yere RQ4 işaret tablosu yüklemeyi önle.
         if (rq3_signs) ggml_cuda_rq3_init_signs();
         else if (rq2_signs) ggml_cuda_rq2_init_signs();
-        else           ggml_cuda_rq4_init_signs();
+        else if (!rq6_signs) ggml_cuda_rq4_init_signs();
     }
 
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);

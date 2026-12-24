@@ -49,16 +49,19 @@ static std::vector<float> run(ggml_backend_t be, ggml_tensor * (*build)(ggml_con
 }
 
 static bool check(const std::vector<float> & a, const std::vector<float> & b, const char * label,
-                  double tol_abs, double tol_nmse) {
-    double max_abs = 0, num = 0, den = 0;
+                  double tol_abs, double tol_nmse, double tol_rel_max = 0.0) {
+    double max_abs = 0, ref_max = 0, num = 0, den = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         double d = (double)b[i] - (double)a[i];
         max_abs = std::max(max_abs, std::fabs(d));
+        ref_max = std::max(ref_max, std::fabs((double)a[i]));
         num += d*d; den += (double)a[i]*(double)a[i];
     }
     double nmse = den > 0 ? num/den : (num > 0 ? INFINITY : 0);
-    bool ok = max_abs <= tol_abs && std::isfinite(nmse) && nmse <= tol_nmse;
-    std::printf("[%-34s] N=%-7zu max_abs=%.3e nmse=%.3e -> %s\n", label, a.size(), max_abs, nmse, ok?"PASS":"FAIL");
+    // Ölçek-duyarlı bağıl tolerans verilmişse (ör. karesel büyüyen SwiGLU çıktıları) onu kullan.
+    double eff_tol_abs = tol_rel_max > 0.0 ? std::max(tol_abs, tol_rel_max * ref_max) : tol_abs;
+    bool ok = max_abs <= eff_tol_abs && std::isfinite(nmse) && nmse <= tol_nmse;
+    std::printf("[%-34s] N=%-7zu max_abs=%.3e (ref=%.2e) nmse=%.3e -> %s\n", label, a.size(), max_abs, ref_max, nmse, ok?"PASS":"FAIL");
     return ok;
 }
 
@@ -105,6 +108,28 @@ static ggml_tensor * build_moe(ggml_context * ctx) {
     return ggml_mul_mat_id(ctx, as, b, ids);
 }
 
+// Füzyonlu Gate+Up+SwiGLU grafiği (MMVQ ve MMQ füzyon yollarını doğrular).
+static ggml_tensor * build_glu(ggml_context * ctx) {
+    ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_RQ6, g_mm.k, g_mm.m);
+    ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_RQ6, g_mm.k, g_mm.m);
+    ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g_mm.k, g_mm.n);
+    ggml_set_name(wg, "wg"); ggml_set_name(wu, "wu"); ggml_set_name(b, "b");
+    ggml_tensor * gate = ggml_mul_mat(ctx, wg, b);
+    ggml_tensor * up   = ggml_mul_mat(ctx, wu, b);
+    return ggml_glu_split(ctx, gate, up, GGML_GLU_OP_SWIGLU);
+}
+
+// Aynı aktivasyonu (src1) paylaşan ardışık iki matmul grafiği (Q/K/V prep ve MMQ önbellek isabetini doğrular).
+static ggml_tensor * build_shared_act(ggml_context * ctx) {
+    ggml_tensor * w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_RQ6, g_mm.k, g_mm.m);
+    ggml_tensor * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_RQ6, g_mm.k, g_mm.m);
+    ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g_mm.k, g_mm.n);
+    ggml_set_name(w1, "w1"); ggml_set_name(w2, "w2"); ggml_set_name(b, "b");
+    ggml_tensor * y1 = ggml_mul_mat(ctx, w1, b);
+    ggml_tensor * y2 = ggml_mul_mat(ctx, w2, b);
+    return ggml_add(ctx, y1, y2);
+}
+
 int main() {
     ggml_backend_load_all();
     char alt[33];
@@ -118,42 +143,77 @@ int main() {
     GGML_ASSERT(cpu);
     bool ok = true;
 
-    for (int64_t n : {1, 64}) {
-        g_mm = {32, n, 8*QK};
-        std::vector<float> f32a, f32b(g_mm.k*g_mm.n);
-        auto q = pack_rq6(g_mm.m, g_mm.k, 0x1234u + (uint32_t) n, f32a);
-        uint32_t s = 0x5678u;
-        for (auto & v : f32b) v = frand(s);
-        std::vector<input> in = {{"a", q.data(), q.size()}, {"b", f32b.data(), f32b.size()*sizeof(float)}};
-        auto a = run(cpu, build_mm, in, "out");
-        auto b = run(cuda, build_mm, in, "out");
-        char label[80]; std::snprintf(label, sizeof(label), "MUL_MAT n=%lld", (long long) n);
-        ok = check(a, b, label, 1.0, n == 1 ? 2e-3 : 1e-4) && ok;
+    // m=32 (küçük) ve m=128 (gerçek non-fallback MMQ) şekillerinde n=1, 8, 64 paritesi.
+    for (int64_t m : {32, 128}) {
+        for (int64_t n : {1, 8, 64}) {
+            g_mm = {m, n, 8*QK};
+            std::vector<float> f32a, f32b(g_mm.k*g_mm.n);
+            auto q = pack_rq6(g_mm.m, g_mm.k, 0x1234u + (uint32_t) (n + m * 7), f32a);
+            uint32_t s = 0x5678u + (uint32_t) m;
+            for (auto & v : f32b) v = frand(s);
+            std::vector<input> in = {{"a", q.data(), q.size()}, {"b", f32b.data(), f32b.size()*sizeof(float)}};
+            auto a = run(cpu, build_mm, in, "out");
+            auto b = run(cuda, build_mm, in, "out");
+            char label[80]; std::snprintf(label, sizeof(label), "MUL_MAT m=%lld n=%lld", (long long) m, (long long) n);
+            ok = check(a, b, label, 1.0, n <= 8 ? 2e-3 : 1e-4) && ok;
+        }
     }
 
-    for (int64_t n_tokens : {1, 64}) {
-        g_moe = {512, 32, 4, 2, n_tokens};
-        const int64_t nrows = g_moe.m * g_moe.n_expert;
-        std::vector<float> f32a;
-        auto q = pack_rq6(nrows, g_moe.k, 0xbeefu + (uint32_t) n_tokens, f32a);
-        std::vector<float> f32b((size_t) g_moe.k * g_moe.n_tokens);
-        uint32_t s = 0xfaceu;
+    // Füzyonlu Gate+Up+SwiGLU (m=128 ile gerçek MMVQ ve MMQ füzyon yolları).
+    for (int64_t n : {1, 64}) {
+        g_mm = {128, n, 4*QK};
+        std::vector<float> fg, fu, f32b(g_mm.k*g_mm.n);
+        auto qg = pack_rq6(g_mm.m, g_mm.k, 0x2222u + (uint32_t) n, fg);
+        auto qu = pack_rq6(g_mm.m, g_mm.k, 0x3333u + (uint32_t) n, fu);
+        uint32_t s = 0x4444u + (uint32_t) n;
         for (auto & v : f32b) v = frand(s);
-        std::vector<int32_t> ids((size_t) g_moe.n_used * g_moe.n_tokens);
-        for (int64_t t = 0; t < g_moe.n_tokens; ++t) {
-            for (int64_t e = 0; e < g_moe.n_used; ++e) {
-                ids[t * g_moe.n_used + e] = (int32_t) ((e + 2*t) % g_moe.n_expert);
+        std::vector<input> in = {{"wg", qg.data(), qg.size()}, {"wu", qu.data(), qu.size()}, {"b", f32b.data(), f32b.size()*sizeof(float)}};
+        auto a = run(cpu, build_glu, in, "out");
+        auto b = run(cuda, build_glu, in, "out");
+        char label[80]; std::snprintf(label, sizeof(label), "GLU_FUSED m=128 n=%lld", (long long) n);
+        ok = check(a, b, label, 2.0, n == 1 ? 3e-3 : 5e-4, 0.015) && ok;
+    }
+
+    // Paylaşımlı aktivasyon (RQ6 prep & MMQ önbellek isabeti + MUL_MAT+ADD).
+    for (int64_t n : {1, 64}) {
+        g_mm = {128, n, 4*QK};
+        std::vector<float> f1, f2, f32b(g_mm.k*g_mm.n);
+        auto q1 = pack_rq6(g_mm.m, g_mm.k, 0x5555u + (uint32_t) n, f1);
+        auto q2 = pack_rq6(g_mm.m, g_mm.k, 0x6666u + (uint32_t) n, f2);
+        uint32_t s = 0x7777u + (uint32_t) n;
+        for (auto & v : f32b) v = frand(s);
+        std::vector<input> in = {{"w1", q1.data(), q1.size()}, {"w2", q2.data(), q2.size()}, {"b", f32b.data(), f32b.size()*sizeof(float)}};
+        auto a = run(cpu, build_shared_act, in, "out");
+        auto b = run(cuda, build_shared_act, in, "out");
+        char label[80]; std::snprintf(label, sizeof(label), "SHARED_ACT_CACHE n=%lld", (long long) n);
+        ok = check(a, b, label, 1.5, n == 1 ? 2e-3 : 2e-4) && ok;
+    }
+
+    for (int64_t m : {32, 128}) {
+        for (int64_t n_tokens : {1, 64}) {
+            g_moe = {512, m, 4, 2, n_tokens};
+            const int64_t nrows = g_moe.m * g_moe.n_expert;
+            std::vector<float> f32a;
+            auto q = pack_rq6(nrows, g_moe.k, 0xbeefu + (uint32_t) (n_tokens + m), f32a);
+            std::vector<float> f32b((size_t) g_moe.k * g_moe.n_tokens);
+            uint32_t s = 0xfaceu + (uint32_t) m;
+            for (auto & v : f32b) v = frand(s);
+            std::vector<int32_t> ids((size_t) g_moe.n_used * g_moe.n_tokens);
+            for (int64_t t = 0; t < g_moe.n_tokens; ++t) {
+                for (int64_t e = 0; e < g_moe.n_used; ++e) {
+                    ids[t * g_moe.n_used + e] = (int32_t) ((e + 2*t) % g_moe.n_expert);
+                }
             }
+            std::vector<input> in = {
+                {"as", q.data(), q.size()},
+                {"b", f32b.data(), f32b.size()*sizeof(float)},
+                {"ids", ids.data(), ids.size()*sizeof(int32_t)},
+            };
+            auto a = run(cpu, build_moe, in, "out");
+            auto b = run(cuda, build_moe, in, "out");
+            char label[80]; std::snprintf(label, sizeof(label), "MUL_MAT_ID m=%lld tok=%lld", (long long) m, (long long) n_tokens);
+            ok = check(a, b, label, 1.0, 2e-3) && ok;
         }
-        std::vector<input> in = {
-            {"as", q.data(), q.size()},
-            {"b", f32b.data(), f32b.size()*sizeof(float)},
-            {"ids", ids.data(), ids.size()*sizeof(int32_t)},
-        };
-        auto a = run(cpu, build_moe, in, "out");
-        auto b = run(cuda, build_moe, in, "out");
-        char label[80]; std::snprintf(label, sizeof(label), "MUL_MAT_ID n_tokens=%lld", (long long) n_tokens);
-        ok = check(a, b, label, 1.0, 2e-3) && ok;
     }
 
     g_gr = {64*QK, 8};

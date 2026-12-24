@@ -222,9 +222,11 @@ static inline void rq6_q8_K_block_avx2(const float * GGML_RESTRICT src, const fl
             maxvv = _mm256_blendv_ps(maxvv, rr[q], gt);
         }
     }
-    float amax_l[8], maxv_l[8] __attribute__((aligned(32)));
-    _mm256_store_ps(amax_l, amaxv);
-    _mm256_store_ps(maxv_l, maxvv);
+    // Her iki yığın dizisini ayrı ayrı 32 bayta hizala; önceki bildiride yalnızca maxv_l hizalanıyordu.
+    float amax_l[8] __attribute__((aligned(32)));
+    float maxv_l[8] __attribute__((aligned(32)));
+    _mm256_storeu_ps(amax_l, amaxv);
+    _mm256_storeu_ps(maxv_l, maxvv);
     float amax = 0.0f, maxv = 0.0f;
     for (int i = 0; i < 8; ++i) {
         if (amax_l[i] > amax) {
@@ -289,29 +291,11 @@ void quantize_row_q8_K_rq6_rot(const float * GGML_RESTRICT x, void * GGML_RESTRI
     for (int64_t ib = 0; ib < nb; ++ib) {
         const float * src = x + ib * QK_K;
 #if defined(__AVX2__)
+        // AVX2 yolunda WHT-32 ve Q8_K nicemleme tek geçişte yapılır; ölü ikinci AVX2 dalı kaldırıldı.
         rq6_q8_K_block_avx2(src, sn, (block_q8_K *) ((char *) y + ib * sizeof(block_q8_K)));
-        continue;
-#endif
+#else
         float rot[QK_K];
         for (int g = 0; g < QK_K; g += 32) {
-#if defined(__AVX2__)
-            __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(src + g +  0), _mm256_loadu_ps(sn +  0));
-            __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(src + g +  8), _mm256_loadu_ps(sn +  8));
-            __m256 v2 = _mm256_mul_ps(_mm256_loadu_ps(src + g + 16), _mm256_loadu_ps(sn + 16));
-            __m256 v3 = _mm256_mul_ps(_mm256_loadu_ps(src + g + 24), _mm256_loadu_ps(sn + 24));
-            v0 = rq6_wht8_avx2(v0);
-            v1 = rq6_wht8_avx2(v1);
-            v2 = rq6_wht8_avx2(v2);
-            v3 = rq6_wht8_avx2(v3);
-            const __m256 w0 = _mm256_add_ps(v0, v1);
-            const __m256 w1 = _mm256_sub_ps(v0, v1);
-            const __m256 w2 = _mm256_add_ps(v2, v3);
-            const __m256 w3 = _mm256_sub_ps(v2, v3);
-            _mm256_storeu_ps(rot + g +  0, _mm256_add_ps(w0, w2));
-            _mm256_storeu_ps(rot + g +  8, _mm256_add_ps(w1, w3));
-            _mm256_storeu_ps(rot + g + 16, _mm256_sub_ps(w0, w2));
-            _mm256_storeu_ps(rot + g + 24, _mm256_sub_ps(w1, w3));
-#else
             float * v = rot + g;
             for (int i = 0; i < 32; ++i) {
                 v[i] = src[g + i] * signs[i];
@@ -330,9 +314,9 @@ void quantize_row_q8_K_rq6_rot(const float * GGML_RESTRICT x, void * GGML_RESTRI
             for (int i = 0; i < 32; ++i) {
                 v[i] *= norm;
             }
-#endif
         }
         quantize_row_q8_K(rot, (char *) y + ib * sizeof(block_q8_K), QK_K);
+#endif
     }
 }
 

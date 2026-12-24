@@ -86,17 +86,19 @@ int main(void) {
     if (!cuda) { std::puts("CUDA backend not found; skipping"); return 0; }
     if (!cpu) cpu=ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     GGML_ASSERT(cpu);
-    const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4, GGML_TYPE_RQ3P16, GGML_TYPE_RQ8};
+    const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4, GGML_TYPE_RQ3P16, GGML_TYPE_RQ6, GGML_TYPE_RQ8};
     const int64_t ns[] = {1,4,64};
     bool ok=true;
     for (ggml_type t : types) for (int64_t n : ns) {
-        g_cfg={t,64,n,256};
+        // m=128 ile gerçek non-fallback MMQ ve RQ6 füzyonlu MMQ/MMVQ yollarını da doğrula.
+        const int64_t m = (t == GGML_TYPE_RQ6) ? 128 : 64;
+        g_cfg={t,m,n,256};
         std::vector<float> f1,f2;
-        auto wg=quant(t,64,256,f1); auto wu=quant(t,64,256,f2);
+        auto wg=quant(t,m,256,f1); auto wu=quant(t,m,256,f2);
         std::vector<float> x((size_t)256*n);
         for (size_t i=0;i<x.size();++i) x[i]=std::sin(float(i)*0.017f)+0.1f;
         auto a=run(cpu,wg,wu,x), b=run(cuda,wg,wu,x);
-        char label[96]; std::snprintf(label,sizeof(label),"%s GLU split", ggml_type_name(t));
+        char label[96]; std::snprintf(label,sizeof(label),"%s GLU split (m=%lld,n=%lld)", ggml_type_name(t), (long long)m, (long long)n);
         ok = diff(a,b,label) && ok;
     }
     ggml_backend_free(cuda); ggml_backend_free(cpu);

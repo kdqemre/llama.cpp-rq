@@ -1108,7 +1108,7 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
                   cache->tensor == (const void *) src1 &&
                   cache->data == src1->data &&
                   cache->ne10 == ne10 && cache->ne11 == ne11 && cache->ne12 == ne12 && cache->ne13 == ne13 &&
-                  cache->s11 == src1->nb[1] && cache->s12 == src1->nb[2] && cache->s13 == src1->nb[3] &&
+                  (size_t) cache->s11 == src1->nb[1] && (size_t) cache->s12 == src1->nb[2] && (size_t) cache->s13 == src1->nb[3] &&
                   cache->bs == bs && cache->nbw0 == (int64_t) nbw0 &&
                   cache->nth == nth && cache->ith == ith &&
                   cache->blocks.size() >= (size_t) n_local * nbw0;

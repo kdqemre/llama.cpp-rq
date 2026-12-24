@@ -4,6 +4,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "norm.cuh"
+#include "mmvq.cuh"
 #include "convert.cuh"
 #include "rq6-signs.cuh"
 #include <cstdint>
@@ -1066,8 +1067,9 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
     ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
-    // Decode-only: prefill runs MMQ and reads the F32 dst, not the Q8_1 scratch.
-    if (scratch != nullptr && ctx.curr_stream_no == 0 && ne01*ne02*ne03 == 1) {
+    // Prefill (MMQ, nrows > MMVQ_MAX_BATCH_SIZE) F32 çıktısını okur ve Q8_1 scratch kullanmaz;
+    // b=1..MMVQ_MAX_BATCH_SIZE aralığındaki MMVQ çağrıları ise scratch füzyonundan yararlanır.
+    if (scratch != nullptr && ctx.curr_stream_no == 0 && ne01*ne02*ne03 <= MMVQ_MAX_BATCH_SIZE) {
         const int64_t nrows = ne01*ne02*ne03;
 
         rms_norm_convert_dst<block_q8_1> convert;
