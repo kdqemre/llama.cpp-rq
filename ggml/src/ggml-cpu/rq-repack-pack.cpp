@@ -85,6 +85,28 @@ struct level_rq4 {
     }
 };
 
+// Q6_K extraction in natural K order (same mapping as dequantize_row_q6_K).
+static inline uint8_t rq6_get_q(const block_rq6 & b, int i) {
+    const int half = i >> 7;
+    const int rem  = i & 127;
+    const uint8_t * ql = b.ql + half * 64;
+    const uint8_t * qh = b.qh + half * 32;
+    if (rem < 32) {
+        const int l = rem;
+        return (uint8_t) ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4));
+    }
+    if (rem < 64) {
+        const int l = rem - 32;
+        return (uint8_t) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4));
+    }
+    if (rem < 96) {
+        const int l = rem - 64;
+        return (uint8_t) ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4));
+    }
+    const int l = rem - 96;
+    return (uint8_t) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4));
+}
+
 // ---------------------------------------------------------------------------
 // Activation codecs
 // ---------------------------------------------------------------------------
@@ -422,6 +444,22 @@ static void repack_rqfp4x8_tile(block_rqfp4x8 & out, const block_rqfp4 * src, in
     }
 }
 
+static void repack_rq6x8_tile(block_rq6x8 & out, const block_rq6 * src, int64_t nblocks) {
+    memset(&out, 0, sizeof(out));
+    for (int r = 0; r < 8; ++r) {
+        const block_rq6 & b = src[r * nblocks];
+        memcpy(&out.d[r], &b.d, sizeof(uint16_t));
+        for (int g = 0; g < 16; ++g) {
+            out.scales[g][r] = b.scales[g];
+        }
+        for (int c = 0; c < 64; ++c) {
+            for (int j = 0; j < 4; ++j) {
+                out.q[c][r][j] = rq6_get_q(b, 4 * c + j);
+            }
+        }
+    }
+}
+
 size_t alloc_size(const struct ggml_tensor * t) {
     if (!t) {
         return 0;
@@ -455,6 +493,10 @@ size_t alloc_size(const struct ggml_tensor * t) {
         case GGML_TYPE_RQ8:
             block_k = QK_RQ8;
             tile_bytes = sizeof(block_rq8x8);
+            break;
+        case GGML_TYPE_RQ6:
+            block_k = QK_RQ6;
+            tile_bytes = sizeof(block_rq6x8);
             break;
         default:
             return ggml_nbytes(t);
@@ -544,6 +586,20 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
         case GGML_TYPE_RQ8: {
             if (k % QK_RQ8 != 0) return 1;
             memcpy(dst, src, (size_t) nrows * (size_t) (k / QK_RQ8) * sizeof(block_q8_0));
+            return 0;
+        }
+
+        case GGML_TYPE_RQ6: {
+            if (k % QK_RQ6 != 0) return 1;
+            const int64_t nb = k / QK_RQ6;
+            const block_rq6 * s = (const block_rq6 *) src;
+            block_rq6x8 * d = (block_rq6x8 *) dst;
+#pragma omp parallel for schedule(static)
+            for (int64_t rt = 0; rt < rowtiles; ++rt) {
+                for (int64_t kb = 0; kb < nb; ++kb) {
+                    repack_rq6x8_tile(d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
+                }
+            }
             return 0;
         }
         default:

@@ -7,7 +7,7 @@
 
 // CPU repack + AVX-VNNI support for the RQ family.
 // Weight layouts are lossless re-orderings of RQ blocks; activation is a
-// two-component rotated Q8 representation for RQ2/RQ3/RQ3P16/RQ4/RQFP4 and
+// two-component rotated Q8 representation for RQ2/RQ3/RQ3P16/RQ4/RQFP4/RQ6 and
 // the original rotated Q8_0 representation for RQ8.
 
 namespace rq_repack {
@@ -51,6 +51,17 @@ struct block_rqfp4x8 {
 };
 static_assert(sizeof(block_rqfp4x8) == 320, "block_rqfp4x8 size");
 
+// 8-row x 256-weight expanded-byte layout for RQ6 (Q6_K blocks in WHT-32 basis).
+// q stores the unsigned 0..63 Q6_K code per weight (q_signed = q - 32) in
+// VNNI-friendly groups: q[chunk][row][4], 4 consecutive K values per row.
+struct alignas(32) block_rq6x8 {
+    uint8_t  q[64][8][4];    // 2048 B: 64 x (8 rows x 4 K), byte-expanded for VNNI
+    int8_t   scales[16][8];  // 128 B: 16 per-row Q6_K sub-block scales
+    uint16_t d[8];           // 16 B: raw FP16 super-block scales
+    uint8_t  pad[16];        // keep 32-byte tile alignment
+};
+static_assert(sizeof(block_rq6x8) == 2208, "block_rq6x8 size");
+
 // 8-row x 32-weight layout for RQ8 (Q8_0 weights with +128 biased bytes).
 struct block_rq8x8 {
     uint16_t d[8];
@@ -77,6 +88,7 @@ struct rq4x8_tag {};
 struct rq3p16x8_tag {};
 struct rqfp4x8_tag {};
 struct rq8x8_tag {};
+struct rq6x8_tag {};
 
 // Activation codecs.
 size_t act32_row_size(int64_t k);
@@ -96,6 +108,7 @@ inline size_t packed_tile_bytes(enum ggml_type type, int64_t k) {
         case GGML_TYPE_RQ3P16:return (size_t) (k / 256) * sizeof(block_rq3p16x8);
         case GGML_TYPE_RQFP4: return (size_t) (k / 64)  * sizeof(block_rqfp4x8);
         case GGML_TYPE_RQ8:   return (size_t) (k / 32)  * sizeof(block_rq8x8);
+        case GGML_TYPE_RQ6:   return (size_t) (k / 256) * sizeof(block_rq6x8);
         default:              return 0;
     }
 }

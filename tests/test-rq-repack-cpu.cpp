@@ -3,7 +3,7 @@
 // Phase 53 gate for the RQ CPU repack + AVX-VNNI path.
 // Compares tensors allocated in the CPU_REPACK buffer against the same
 // quantized bytes evaluated through the normal CPU buffer for all RQ types
-// (RQ2/RQ3/RQ3P16/RQ4/RQFP4/RQ8), MUL_MAT decode/prefill shapes,
+// (RQ2/RQ3/RQ3P16/RQ4/RQFP4/RQ8/RQ6), MUL_MAT decode/prefill shapes,
 // MUL_MAT_ID 3D expert tensors, degenerate/zero blocks and sign/rotation
 // sensitive activations. Also checks that CPU_REPACK get_alloc_size covers the
 // larger packed RQ2/RQ3/RQ3P16/RQ4 layouts.
@@ -81,11 +81,13 @@ static bool set_rq_test_signs() {
     const std::string p2 = make_sign_pattern(0);
     const std::string p3 = make_sign_pattern(1);
     const std::string p4 = make_sign_pattern(2);
+    const std::string p6 = make_sign_pattern(5);
 
     bool ok = true;
     ok &= ggml_rq_set_signs(GGML_TYPE_RQ2, p2.c_str());
     ok &= ggml_rq_set_signs(GGML_TYPE_RQ3, p3.c_str());
     ok &= ggml_rq_set_signs(GGML_TYPE_RQ4, p4.c_str());
+    ok &= ggml_rq_set_signs(GGML_TYPE_RQ6, p6.c_str());
 
     const struct {
         enum ggml_type type;
@@ -97,6 +99,7 @@ static bool set_rq_test_signs() {
         { GGML_TYPE_RQ4,    &p4 },
         { GGML_TYPE_RQFP4,  &p4 },
         { GGML_TYPE_RQ8,    &p4 },
+        { GGML_TYPE_RQ6,    &p6 },
     };
     for (const auto & c : checks) {
         float signs[32];
@@ -201,7 +204,7 @@ static bool act32_equal(const rq_repack::act32 & a, const rq_repack::act32 & b) 
 }
 
 static void test_act32_quantizer_parity() {
-    const enum ggml_type types[] = { GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4 };
+    const enum ggml_type types[] = { GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4, GGML_TYPE_RQ6 };
     for (enum ggml_type type : types) {
         float signs[32];
         if (!ggml_rq_get_signs(type, signs)) {
@@ -273,6 +276,8 @@ static size_t expected_packed_bytes(enum ggml_type type, int64_t rows, int64_t k
             return row_tiles * (size_t) (k / 64) * sizeof(rq_repack::block_rqfp4x8);
         case GGML_TYPE_RQ8:
             return row_tiles * (size_t) (k / 32) * sizeof(rq_repack::block_rq8x8);
+        case GGML_TYPE_RQ6:
+            return row_tiles * (size_t) (k / 256) * sizeof(rq_repack::block_rq6x8);
         default:
             return 0;
     }
@@ -513,6 +518,7 @@ static void test_alloc_sizes(ggml_backend_buffer_type_t repack_buft) {
         { GGML_TYPE_RQ4,    "rq4",    true  },
         { GGML_TYPE_RQFP4,  "rqfp4",  false },
         { GGML_TYPE_RQ8,    "rq8",    false },
+        { GGML_TYPE_RQ6,    "rq6",    true  },
     };
     const struct {
         int64_t rows;
@@ -859,6 +865,7 @@ int main(void) {
         { GGML_TYPE_RQ4,    "rq4"    },
         { GGML_TYPE_RQFP4,  "rqfp4"  },
         { GGML_TYPE_RQ8,    "rq8"    },
+        { GGML_TYPE_RQ6,    "rq6"    },
     };
 
     for (int ti = 0; ti < (int) (sizeof(types) / sizeof(types[0])); ++ti) {

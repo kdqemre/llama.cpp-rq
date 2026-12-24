@@ -2,7 +2,7 @@
 //
 // Weight layout: tile-major, 8 output rows per tile, k/blockK blocks per tile.
 // Activation layout: row-major; act32 (88 B / 32 values, two int8 components)
-// for RQ2/RQ3/RQ3P16/RQ4/RQFP4, and block_q8_0 (34 B / 32 values) for RQ8.
+// for RQ2/RQ3/RQ3P16/RQ4/RQFP4/RQ6, and block_q8_0 (34 B / 32 values) for RQ8.
 
 #include "rq-repack.h"
 #include "ggml-impl.h"
@@ -26,6 +26,7 @@ enum class rq_kind {
     RQ234,   // RQ2/RQ3/RQ4: block_rq234x8, per-32 sc/mn
     RQ3P16,  // RQ3P16:      block_rq3p16x8, per-16 sc/mn
     RQFP4,   // RQFP4:       block_rqfp4x8, per-32 d/dmin
+    RQ6,     // RQ6:         block_rq6x8, expanded Q6_K levels + act32
     RQ8,     // RQ8:         block_rq8x8, Q8_0 activation
 };
 
@@ -38,6 +39,7 @@ static inline int rq_block_k(rq_kind k) {
         case rq_kind::RQ234:  return 256;
         case rq_kind::RQ3P16: return 256;
         case rq_kind::RQFP4:  return 64;
+        case rq_kind::RQ6:    return 256;
         case rq_kind::RQ8:    return 32;
     }
     return 0;
@@ -168,6 +170,39 @@ static void rq_kernel_scalar(int n, float * s, size_t bs, const void * vx,
                     }
                 }
             }
+        } else if constexpr (K == rq_kind::RQ6) {
+            const block_rq6x8 * btab = (const block_rq6x8 *) vx + (size_t) x * nb;
+            for (int l = 0; l < nb; ++l) {
+                const block_rq6x8 & b = btab[l];
+                float d[8];
+                for (int r = 0; r < 8; ++r) d[r] = rq_half_to_float(b.d[r]);
+                for (int g = 0; g < 16; ++g) {
+                    const int half = g & 1;
+                    for (int m = 0; m < M; ++m) {
+                        const act32 * a = (const act32 *) ((const uint8_t *) vy + (size_t) m * row_stride)
+                                         + l * 8 + (g >> 1);
+                        const float dhi = a->d_hi;
+                        const float dlo = a->d_lo;
+                        const int32_t shi = a->sum_hi[half];
+                        const int32_t slo = a->sum_lo[half];
+                        for (int r = 0; r < 8; ++r) {
+                            int dot_hi = 0, dot_lo = 0;
+                            for (int c = 0; c < 4; ++c) {
+                                const uint8_t * qw = b.q[4 * g + c][r];
+                                const int8_t * qh = a->q_hi + half * 16 + 4 * c;
+                                const int8_t * ql = a->q_lo + half * 16 + 4 * c;
+                                for (int i = 0; i < 4; ++i) {
+                                    dot_hi += (int) qw[i] * (int) qh[i];
+                                    dot_lo += (int) qw[i] * (int) ql[i];
+                                }
+                            }
+                            const float A = dhi * (float) (dot_hi - 32 * shi)
+                                          + dlo * (float) (dot_lo - 32 * slo);
+                            acc[m][r] += d[r] * (float) b.scales[g][r] * A;
+                        }
+                    }
+                }
+            }
         } else { // RQ8
             const block_rq8x8 * btab = (const block_rq8x8 *) vx + (size_t) x * nb;
             for (int l = 0; l < nb; ++l) {
@@ -218,6 +253,10 @@ static inline __m256 rq_f16x8(const uint16_t * p) {
 
 static inline __m256 rq_u8_f32x8(const uint8_t * p) {
     return _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) p)));
+}
+
+static inline __m256 rq_s8_f32x8(const int8_t * p) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) p)));
 }
 
 static inline __m256i rq_bcast4(const int8_t * p) {
@@ -391,6 +430,38 @@ static void rq_kernel_avx2(int n, float * s, size_t bs, const void * vx,
                         const __m256 B = _mm256_set1_ps(Bs);
                         acc[m] = _mm256_sub_ps(_mm256_add_ps(acc[m], _mm256_mul_ps(d, A)),
                                                _mm256_mul_ps(dm, B));
+                    }
+                }
+            }
+        } else if constexpr (K == rq_kind::RQ6) {
+            const block_rq6x8 * btab = (const block_rq6x8 *) vx + (size_t) x * nb;
+            for (int l = 0; l < nb; ++l) {
+                const block_rq6x8 & b = btab[l];
+                const __m256 d = rq_f16x8(b.d);
+                for (int g = 0; g < 16; ++g) {
+                    const int half = g & 1;
+                    __m256i dhi_u[M], dlo_u[M];
+                    for (int m = 0; m < M; ++m) {
+                        dhi_u[m] = _mm256_setzero_si256();
+                        dlo_u[m] = _mm256_setzero_si256();
+                    }
+                    for (int c = 0; c < 4; ++c) {
+                        const __m256i w = _mm256_loadu_si256((const __m256i *) &b.q[4 * g + c][0][0]);
+                        for (int m = 0; m < M; ++m) {
+                            const act32 * a = (const act32 *) yrow[m] + l * 8 + (g >> 1);
+                            dhi_u[m] = rq_dpbusd_levels(dhi_u[m], w, rq_bcast4(a->q_hi + half * 16 + 4 * c));
+                            dlo_u[m] = rq_dpbusd_levels(dlo_u[m], w, rq_bcast4(a->q_lo + half * 16 + 4 * c));
+                        }
+                    }
+                    const __m256 coeff = _mm256_mul_ps(d, rq_s8_f32x8(b.scales[g]));
+                    for (int m = 0; m < M; ++m) {
+                        const act32 * a = (const act32 *) yrow[m] + l * 8 + (g >> 1);
+                        const __m256i dhi_s = _mm256_sub_epi32(dhi_u[m], _mm256_set1_epi32(32 * a->sum_hi[half]));
+                        const __m256i dlo_s = _mm256_sub_epi32(dlo_u[m], _mm256_set1_epi32(32 * a->sum_lo[half]));
+                        const __m256 dot = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_set1_ps(a->d_hi), _mm256_cvtepi32_ps(dhi_s)),
+                            _mm256_mul_ps(_mm256_set1_ps(a->d_lo), _mm256_cvtepi32_ps(dlo_s)));
+                        acc[m] = _mm256_fmadd_ps(coeff, dot, acc[m]);
                     }
                 }
             }
@@ -596,6 +667,10 @@ void gemv(enum ggml_type type, int n, float * s, size_t bs, const void * vx,
             assert(n % 64 == 0);
             rq_gemv_dispatch<rq_kind::RQFP4>(n, s, bs, vx, vy, nr, nc);
             break;
+        case GGML_TYPE_RQ6:
+            assert(n % 256 == 0);
+            rq_gemv_dispatch<rq_kind::RQ6>(n, s, bs, vx, vy, nr, nc);
+            break;
         case GGML_TYPE_RQ8:
             assert(n % 32 == 0);
             rq8_gemv_rowmajor(n, s, bs, vx, vy, nr, nc);
@@ -623,6 +698,10 @@ void gemm(enum ggml_type type, int n, float * s, size_t bs, const void * vx,
         case GGML_TYPE_RQFP4:
             assert(n % 64 == 0);
             rq_gemm_dispatch<rq_kind::RQFP4>(n, s, bs, vx, vy, nr, nc);
+            break;
+        case GGML_TYPE_RQ6:
+            assert(n % 256 == 0);
+            rq_gemm_dispatch<rq_kind::RQ6>(n, s, bs, vx, vy, nr, nc);
             break;
         case GGML_TYPE_RQ8:
             assert(n % 32 == 0);

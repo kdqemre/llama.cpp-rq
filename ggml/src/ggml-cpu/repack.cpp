@@ -4568,6 +4568,9 @@ template <> int repack<rq_repack::rqfp4x8_tag, 8, 8>(ggml_tensor * t, const void
 template <> int repack<rq_repack::rq8x8_tag, 8, 8>(ggml_tensor * t, const void * data, size_t) {
     return rq_repack::repack_tensor(GGML_TYPE_RQ8, t->data, data, ggml_nrows(t), t->ne[0]);
 }
+template <> int repack<rq_repack::rq6x8_tag, 8, 8>(ggml_tensor * t, const void * data, size_t) {
+    return rq_repack::repack_tensor(GGML_TYPE_RQ6, t->data, data, ggml_nrows(t), t->ne[0]);
+}
 
 #define GGML_RQ_REPACK_DISPATCH(TAG, TYPE) \
 template <> void gemv<TAG, 8, 8, TYPE>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { \
@@ -4582,6 +4585,7 @@ GGML_RQ_REPACK_DISPATCH(rq_repack::rq4x8_tag, GGML_TYPE_RQ4)
 GGML_RQ_REPACK_DISPATCH(rq_repack::rq3p16x8_tag, GGML_TYPE_RQ3P16)
 GGML_RQ_REPACK_DISPATCH(rq_repack::rqfp4x8_tag, GGML_TYPE_RQFP4)
 GGML_RQ_REPACK_DISPATCH(rq_repack::rq8x8_tag, GGML_TYPE_RQ8)
+GGML_RQ_REPACK_DISPATCH(rq_repack::rq6x8_tag, GGML_TYPE_RQ6)
 #undef GGML_RQ_REPACK_DISPATCH
 
 template <ggml_type PARAM_TYPE, int64_t INTER_SIZE>
@@ -4606,6 +4610,7 @@ template <> struct is_rq_repack_tag<rq_repack::rq4x8_tag>    : std::true_type {}
 template <> struct is_rq_repack_tag<rq_repack::rq3p16x8_tag> : std::true_type {};
 template <> struct is_rq_repack_tag<rq_repack::rqfp4x8_tag>  : std::true_type {};
 template <> struct is_rq_repack_tag<rq_repack::rq8x8_tag>    : std::true_type {};
+template <> struct is_rq_repack_tag<rq_repack::rq6x8_tag>    : std::true_type {};
 
 struct rq_mmid_task {
     int32_t cur_a;
@@ -5118,7 +5123,8 @@ class tensor_traits : public tensor_traits_base {
                 std::is_same_v<BLOC_TYPE, rq_repack::rq4x8_tag> ||
                 std::is_same_v<BLOC_TYPE, rq_repack::rq3p16x8_tag> ||
                 std::is_same_v<BLOC_TYPE, rq_repack::rqfp4x8_tag> ||
-                std::is_same_v<BLOC_TYPE, rq_repack::rq8x8_tag>) {
+                std::is_same_v<BLOC_TYPE, rq_repack::rq8x8_tag> ||
+                std::is_same_v<BLOC_TYPE, rq_repack::rq6x8_tag>) {
                 int ir1 = 0;
                 if (nr1 >= 4 && ncols % NB_COLS == 0) {
                     const size_t act_row_bytes = ACT::row_size(ne10);
@@ -5221,6 +5227,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                                                  rq_repack::act32_policy<GGML_TYPE_RQFP4>> rqfp4_8x8_act32;
     static const ggml::cpu::repack::tensor_traits<rq_repack::rq8x8_tag, 8, 8, GGML_TYPE_RQ8,
                                                  rq_repack::act_rq8_policy> rq8_8x8_q8rot;
+    static const ggml::cpu::repack::tensor_traits<rq_repack::rq6x8_tag, 8, 8, GGML_TYPE_RQ6,
+                                                 rq_repack::act32_policy<GGML_TYPE_RQ6>> rq6_8x8_act32;
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
@@ -5285,6 +5293,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 break;
             case GGML_TYPE_RQFP4:
                 if (cur->ne[0] % 64 == 0) return &rqfp4_8x8_act32;
+                break;
+            case GGML_TYPE_RQ6:
+                if (cur->ne[0] % 256 == 0) return &rq6_8x8_act32;
                 break;
             case GGML_TYPE_RQ8:
                 // RQ8 blocks are already native Q8_0; the stock CPU path already
