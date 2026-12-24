@@ -783,22 +783,24 @@ void quantize_row_q8_1_cuda(
     });
 }
 
-static uint32_t quantize_rq_sign_mask(bool rq3_signs, bool rq2_signs) {
-    struct masks_t { uint32_t mask4, mask3, mask2; };
+static uint32_t quantize_rq_sign_mask(bool rq3_signs, bool rq2_signs, bool rq6_signs) {
+    struct masks_t { uint32_t mask4, mask6, mask3, mask2; };
     static const masks_t masks = []() {
-        masks_t m = {0, 0, 0};
-        float h4[32], h3[32], h2[32];
+        masks_t m = {0, 0, 0, 0};
+        float h4[32], h6[32], h3[32], h2[32];
         ggml_rq_get_signs(GGML_TYPE_RQ4, h4);
+        ggml_rq_get_signs(GGML_TYPE_RQ6, h6);
         ggml_rq_get_signs(GGML_TYPE_RQ3, h3);
         ggml_rq_get_signs(GGML_TYPE_RQ2, h2);
         for (int i = 0; i < 32; ++i) {
             if (h4[i] >= 0.0f) m.mask4 |= (1u << i);
+            if (h6[i] >= 0.0f) m.mask6 |= (1u << i);
             if (h3[i] >= 0.0f) m.mask3 |= (1u << i);
             if (h2[i] >= 0.0f) m.mask2 |= (1u << i);
         }
         return m;
     }();
-    return rq3_signs ? masks.mask3 : (rq2_signs ? masks.mask2 : masks.mask4);
+    return rq6_signs ? masks.mask6 : (rq3_signs ? masks.mask3 : (rq2_signs ? masks.mask2 : masks.mask4));
 }
 
 template <typename src_t>
@@ -806,11 +808,11 @@ static void quantize_mmq_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
-        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, cudaStream_t stream) {
+        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const bool rq6_signs, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
-    const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs) : 0u;
+    const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs, rq6_signs) : 0u;
     if (rq4_rotate) {
         if (rq3_signs) ggml_cuda_rq3_init_signs();
         else if (rq2_signs) ggml_cuda_rq2_init_signs();
@@ -843,10 +845,10 @@ void quantize_mmq_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
-        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, cudaStream_t stream) {
+        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const bool rq6_signs, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         quantize_mmq_q8_1_cuda(x_t, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3,
-                               rq4_rotate, rq3_signs, rq2_signs, stream);
+                               rq4_rotate, rq3_signs, rq2_signs, rq6_signs, stream);
     });
 }
 
@@ -1504,10 +1506,10 @@ static void quantize_scatter_mmq_q8_1_cuda(
         const src_t * x, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
         const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used,
-        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, cudaStream_t stream) {
+        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const bool rq6_signs, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
-    const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs) : 0u;
+    const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs, rq6_signs) : 0u;
     if (rq4_rotate) {
         if (rq3_signs) ggml_cuda_rq3_init_signs();
         else if (rq2_signs) ggml_cuda_rq2_init_signs();
@@ -1540,9 +1542,9 @@ void quantize_scatter_mmq_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
         const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used,
-        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, cudaStream_t stream) {
+        const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const bool rq6_signs, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_scatter_mmq_q8_1_cuda(x_t, ids_src1_inv, vy, type_src0, ne00, stride_token, ne0, n_tokens, nrows_dst, n_expert_used, rq4_rotate, rq3_signs, rq2_signs, stream);
+        quantize_scatter_mmq_q8_1_cuda(x_t, ids_src1_inv, vy, type_src0, ne00, stride_token, ne0, n_tokens, nrows_dst, n_expert_used, rq4_rotate, rq3_signs, rq2_signs, rq6_signs, stream);
     });
 }
 

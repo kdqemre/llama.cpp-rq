@@ -64,6 +64,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_RQ3_K_L:   name = LLAMA_FTYPE_PREFIX "RQ3_K_L - 3.50 bpw Rotated Quant 3-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQ3P16_K_L: name = LLAMA_FTYPE_PREFIX "RQ3P16_K_L - 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)"; break;
         case LLAMA_FTYPE_MOSTLY_RQ8:       name = LLAMA_FTYPE_PREFIX "RQ8 - 8.50 bpw Rotated Quant 8-bit (Q8_0 blocks in RQ4-H32/sign basis)"; break;
+        case LLAMA_FTYPE_MOSTLY_RQ6_K_L:   name = LLAMA_FTYPE_PREFIX "RQ6_K_L - 6.5625 bpw Rotated Quant 6-bit Large (Q6_K blocks in WHT-32/sign basis)"; break;
         case LLAMA_FTYPE_MOSTLY_RQ2_K_L:   name = LLAMA_FTYPE_PREFIX "RQ2_K_L - 2.50 bpw Rotated Quant 2-bit Large"; break;
         case LLAMA_FTYPE_MOSTLY_RQFP4:     name = LLAMA_FTYPE_PREFIX "RQFP4 - 5.00 bpw Rotated FP4 (uniform 16-level, per-32 FP16 scale/min, WHT)"; break;
         case LLAMA_FTYPE_MOSTLY_RQFP4_K_XL: name = LLAMA_FTYPE_PREFIX "RQFP4_K_XL - 5.93 bpw Rotated FP4 XL (Q6 MTP/tails, Q8 embd/output)"; break;
@@ -555,6 +556,7 @@ static void apply_rq_signs(const struct gguf_context * meta) {
         { "rq.signs.rq2", "RQ2_SIGNS", GGML_TYPE_RQ2 },
         { "rq.signs.rq3", "RQ3_SIGNS", GGML_TYPE_RQ3 },
         { "rq.signs.rq4", "RQ4_SIGNS", GGML_TYPE_RQ4 },
+        { "rq.signs.rq6", "RQ6_SIGNS", GGML_TYPE_RQ6 },
     };
     for (const auto & slot : slots) {
         const int kid = gguf_find_key(meta, slot.key);
@@ -932,6 +934,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_RQ2:     ftype = LLAMA_FTYPE_MOSTLY_RQ2_K_L;   break;
             case GGML_TYPE_RQFP4:   ftype = LLAMA_FTYPE_MOSTLY_RQFP4;     break;
             case GGML_TYPE_RQ8:     ftype = LLAMA_FTYPE_MOSTLY_RQ8;       break;
+            case GGML_TYPE_RQ6:     ftype = LLAMA_FTYPE_MOSTLY_RQ6_K_L;   break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

@@ -1650,6 +1650,23 @@ void ggml_vec_dot_rq3p16_f32(int n, float * s, size_t bs, const void * vx, size_
     *s = sum;
 }
 
+void ggml_vec_dot_rq6_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_RQ6 == 0);
+    assert(nrc == 1);
+    UNUSED(bs); UNUSED(bx); UNUSED(by);
+    float deq[QK_RQ6];
+    const int nb = n / QK_RQ6;
+    const float * y = (const float *) vy;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        dequantize_row_rq6((const block_rq6 *) vx + b, deq, QK_RQ6);
+        for (int i = 0; i < QK_RQ6; ++i) {
+            sum += deq[i] * y[b*QK_RQ6 + i];
+        }
+    }
+    *s = sum;
+}
+
 // Extern: RQ3 sign pattern (defined in ggml-quants.c, env RQ3_SIGNS).
 extern const float * rq3_signs_ptr(void);
 extern const float RQ3_SIGNS[32];

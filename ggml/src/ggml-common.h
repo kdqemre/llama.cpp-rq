@@ -529,6 +529,15 @@ typedef struct {
 } block_q6_K;
 static_assert(sizeof(block_q6_K) == sizeof(ggml_half) + QK_K / 16 + 3*QK_K/4, "wrong q6_K block size/padding");
 
+// Rotated Quant 6-bit (RQ6): byte-identical to block_q6_K (210 B / 256 = 6.5625 bpw).
+// Weights are stored in the WHT-32/sign rotated basis; dequantization applies the
+// inverse randomized Hadamard transform per 32-element group.
+#define QK_RQ6 QK_K
+#define QR_RQ6 2
+#define QI_RQ6 32
+typedef block_q6_K block_rq6;
+static_assert(sizeof(block_rq6) == sizeof(block_q6_K), "wrong rq6 block size/padding");
+
 // This is only used for intermediate quantization and dot products
 typedef struct {
     float   d;              // delta

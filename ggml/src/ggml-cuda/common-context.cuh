@@ -167,6 +167,7 @@ struct ggml_cuda_internal_async;
 enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6 = 2, // rows are forward-RHT rotated for RQ6
 };
 
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
@@ -178,6 +179,20 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
     return scratch;
 }
+
+struct ggml_cuda_rq6_prep_key {
+    uint64_t generation = 0;
+    cudaStream_t stream = nullptr;
+    const void * src = nullptr;
+    int64_t ne00 = 0, s01 = 0, s02 = 0, s03 = 0;
+    int64_t ne0 = 0, ne1 = 0, ne2 = 0, ne3 = 0;
+
+    bool operator==(const ggml_cuda_rq6_prep_key & o) const {
+        return generation == o.generation && stream == o.stream && src == o.src &&
+               ne00 == o.ne00 && s01 == o.s01 && s02 == o.s02 && s03 == o.s03 &&
+               ne0 == o.ne0 && ne1 == o.ne1 && ne2 == o.ne2 && ne3 == o.ne3;
+    }
+};
 
 struct ggml_backend_cuda_context {
     int device;
@@ -197,6 +212,13 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
+    // RQ6: cache the rotated q8_1 activation across consumers of the same src1
+    // within a single graph_compute call. Buffer is owned by this context.
+    uint64_t rq6_prep_generation = 0;
+    ggml_cuda_rq6_prep_key rq6_prep_key;
+    void * rq6_prep_cache_data = nullptr;
+    size_t rq6_prep_cache_size = 0;
+
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
@@ -208,7 +230,8 @@ struct ggml_backend_cuda_context {
     // at the end of graph_compute: the rows are not valid outside the call that wrote them
     void convert_scratch_clear() {
         for (ggml_tensor * scratch : convert_written) {
-            memset(scratch->op_params, 0, sizeof(scratch->op_params));
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, 0);
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE, 0);
         }
         convert_written.clear();
     }

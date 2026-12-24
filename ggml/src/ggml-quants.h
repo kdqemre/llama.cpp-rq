@@ -111,6 +111,9 @@ GGML_API size_t quantize_rq4(const float * GGML_RESTRICT src, void * GGML_RESTRI
 GGML_API void quantize_row_rq8_ref(const float * GGML_RESTRICT x, block_rq8 * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_rq8(const block_rq8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API size_t quantize_rq8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+GGML_API void quantize_row_rq6_ref(const float * GGML_RESTRICT x, block_rq6 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_rq6(const block_rq6 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_rq6(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 GGML_API void quantize_row_rq3_ref(const float * GGML_RESTRICT x, block_rq3 * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_rq3(const block_rq3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API size_t quantize_rq3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);

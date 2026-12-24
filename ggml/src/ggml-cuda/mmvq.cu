@@ -13,6 +13,8 @@
 #include "rq3-signs.cuh"
 #include "rq2-prep.cuh"
 #include "rq2-signs.cuh"
+#include "rq6-prep.cuh"
+#include "rq6-signs.cuh"
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -2220,8 +2222,36 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-    if (ggml_cuda_is_rq_type(src0->type)) {
+    const bool rq6_rot = src0->type == GGML_TYPE_RQ6;
+    if (ggml_cuda_is_rq_type(src0->type) && !rq6_rot) {
         fusion = nullptr;
+    }
+    ggml_tensor src0_eff;
+    ggml_cuda_mm_fusion_args_host fusion_eff;
+    ggml_tensor gate_eff, shared_up_eff, shared_gate_eff;
+    if (rq6_rot) {
+        src0_eff = *src0;
+        src0_eff.type = GGML_TYPE_Q6_K;
+        src0 = &src0_eff;
+        if (fusion) {
+            fusion_eff = *fusion;
+            if (fusion_eff.gate) {
+                gate_eff = *fusion_eff.gate;
+                gate_eff.type = GGML_TYPE_Q6_K;
+                fusion_eff.gate = &gate_eff;
+            }
+            if (fusion_eff.shared_up) {
+                shared_up_eff = *fusion_eff.shared_up;
+                shared_up_eff.type = GGML_TYPE_Q6_K;
+                fusion_eff.shared_up = &shared_up_eff;
+            }
+            if (fusion_eff.shared_gate) {
+                shared_gate_eff = *fusion_eff.shared_gate;
+                shared_gate_eff.type = GGML_TYPE_Q6_K;
+                fusion_eff.shared_gate = &shared_gate_eff;
+            }
+            fusion = &fusion_eff;
+        }
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -2318,12 +2348,32 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const bool q8_rot = ggml_rq_is_q8_rot_type(src0->type);
     const bool rq_type = src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ2 ||
-                         src0->type == GGML_TYPE_RQFP4 || src0->type == GGML_TYPE_RQ3P16 || q8_rot;
+                         src0->type == GGML_TYPE_RQFP4 || src0->type == GGML_TYPE_RQ3P16 || q8_rot || rq6_rot;
     const void * src1_q8_1_d = nullptr;
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (rq_type) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        bool rq6_cached = false;
+        if (rq6_rot) {
+            ggml_cuda_rq6_init_signs();
+            if (const void * converted = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
+                src1_q8_1_d = converted;
+                rq6_cached = true;
+            }
+            if (!rq6_cached) {
+                const int64_t cs11 = src1->nb[1] / ts_src1;
+                const int64_t cs12 = src1->nb[2] / ts_src1;
+                const int64_t cs13 = src1->nb[3] / ts_src1;
+                if (block_q8_1 * cached = ggml_cuda_rq6_prep_act_q8_cached(
+                        ctx, stream, (const float *) src1->data,
+                        ne10, cs11, cs12, cs13, ne10_padded, ne11, ne12, ne13)) {
+                    src1_q8_1_d = cached;
+                    rq6_cached = true;
+                }
+            }
+        }
+        if (!rq6_cached) {
+        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         // RQ4/RQ3/RQ2/RQFP4: forward-WHT-rotate the activation via the fused prep kernel (Kernel A):
         // emits a layout-identical rotated q8_1 (ds.x = rotated scale, ds.y = the rotated
         // block sum used as the min term). vec_dot_rq{4,3}_q8_1_rot
@@ -2332,7 +2382,9 @@ void ggml_cuda_mul_mat_vec_q(
         // <w_rot, WHT(a_nat)> so the generic MMVQ path is correct for ALL ncols.
         // RQFP4 uses the same rq4 sign pattern and the plain vec_dot_nvfp4_q8_1
         // (the rotation lives entirely in the prep kernel + the baked weights).
-        if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQFP4 || q8_rot) {
+        if (rq6_rot) {
+            ggml_cuda_rq6_init_signs();
+        } else if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQFP4 || q8_rot) {
             ggml_cuda_rq4_init_signs();
         } else if (src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16) {
             ggml_cuda_rq3_init_signs();
@@ -2342,7 +2394,10 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        if (q8_rot) {
+        if (rq6_rot) {
+            ggml_cuda_rq6_prep_act_q8((const float *) src1->data, (block_q8_1 *) src1_q8_1.get(),
+                                      ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        } else if (q8_rot) {
             ggml_cuda_rq4_prep_act_q8((const float *) src1->data, (block_q8_1 *) src1_q8_1.get(),
                                        ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
         } else if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQFP4) {
@@ -2356,6 +2411,7 @@ void ggml_cuda_mul_mat_vec_q(
                                        ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
         }
         src1_q8_1_d = src1_q8_1.get();
+        }
     } else {
         // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
         src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
@@ -2425,6 +2481,14 @@ void ggml_cuda_op_mul_mat_vec_q(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream) {
 
+    const bool rq6_rot = src0->type == GGML_TYPE_RQ6;
+    ggml_tensor src0_eff;
+    if (rq6_rot) {
+        src0_eff = *src0;
+        src0_eff.type = GGML_TYPE_Q6_K;
+        src0 = &src0_eff;
+    }
+
     const int64_t ne00 = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
 
@@ -2440,16 +2504,21 @@ void ggml_cuda_op_mul_mat_vec_q(
     const int64_t nrows_dst = id == ctx.device ? ne0 : row_diff;
 
     const bool q8_rot = ggml_rq_is_q8_rot_type(src0->type);
-    if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4 ||
+    if (rq6_rot || src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4 ||
         src0->type == GGML_TYPE_RQ3P16 || q8_rot) {
         // RQ4/RQ3/RQFP4: src1_ddq_i was quantized without the forward-WHT rotation; re-quantize
         // from the FP32 source via the fused prep kernel (rotated q8_1 + FP32 Sa sidecar)
         // so vec_dot_rq{4,3}_q8_1_rot in the generic MMVQ path is correct.
         const bool is_rq4 = (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQFP4 || q8_rot);
         const bool is_rq2 = (src0->type == GGML_TYPE_RQ2);
-        if (is_rq4) ggml_cuda_rq4_init_signs(); else if (is_rq2) ggml_cuda_rq2_init_signs(); else ggml_cuda_rq3_init_signs();
+        if (rq6_rot) ggml_cuda_rq6_init_signs();
+        else if (is_rq4) ggml_cuda_rq4_init_signs(); else if (is_rq2) ggml_cuda_rq2_init_signs(); else ggml_cuda_rq3_init_signs();
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(id), src1_ncols * src1_padded_row_size * sizeof(block_q8_1)/QK8_1);
-        if (q8_rot) {
+        if (rq6_rot) {
+            ggml_cuda_rq6_prep_act_q8(src1_ddf_i, (block_q8_1 *) src1_q8_1.get(),
+                                      ne10, ne10, src1_ncols*ne10, src1_ncols*ne10,
+                                      src1_padded_row_size, src1_ncols, 1, 1, stream);
+        } else if (q8_rot) {
             ggml_cuda_rq4_prep_act_q8(src1_ddf_i, (block_q8_1 *) src1_q8_1.get(),
                                        ne10, ne10, src1_ncols*ne10, src1_ncols*ne10,
                                        src1_padded_row_size, src1_ncols, 1, 1, stream);

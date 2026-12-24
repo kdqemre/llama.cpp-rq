@@ -483,6 +483,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_NVFP4:  return GGML_TYPE_Q5_0;
         case GGML_TYPE_RQ3P16: return GGML_TYPE_Q8_0;
         case GGML_TYPE_RQ8:    return GGML_TYPE_Q8_0;
+        case GGML_TYPE_RQ6:    return GGML_TYPE_Q8_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
@@ -576,6 +577,11 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     // Manual tensor overrides are applied before this function and bypass it.
     if (ftype == LLAMA_FTYPE_MOSTLY_RQ8) {
         return apply_arch_precision_floors(GGML_TYPE_RQ8);
+    }
+    // RQ6_K_L: rotated Q6_K (WHT-32 + byte-identical Q6_K blocks) for every
+    // tensor that the Q6_K/Q8_0 quantizer would quantize.
+    if (ftype == LLAMA_FTYPE_MOSTLY_RQ6_K_L) {
+        return apply_arch_precision_floors(GGML_TYPE_RQ6);
     }
     // NVFP4: every allowed 2d/3d weight tensor, explicit overrides handled by the caller.
     if (ftype == LLAMA_FTYPE_MOSTLY_NVFP4) {
@@ -3477,6 +3483,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;
         case LLAMA_FTYPE_MOSTLY_RQ8: return GGML_TYPE_RQ8;
+        case LLAMA_FTYPE_MOSTLY_RQ6_K_L: return GGML_TYPE_RQ6;
         case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
         case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
@@ -3820,8 +3827,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             { "rq.signs.rq2", GGML_TYPE_RQ2, 0 },
             { "rq.signs.rq3", GGML_TYPE_RQ3, 1 },
             { "rq.signs.rq4", GGML_TYPE_RQ4, 2 },
+            { "rq.signs.rq6", GGML_TYPE_RQ6, 3 },
         };
-        bool used[3] = { false, false, false };
+        bool used[4] = { false, false, false, false };
         for (const auto & tm : metadata) {
             switch (tm.target_type) {
                 case GGML_TYPE_RQ2:   used[0] = true; break;
@@ -3830,6 +3838,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 case GGML_TYPE_RQ4:
                 case GGML_TYPE_RQFP4:
                 case GGML_TYPE_RQ8:   used[2] = true; break;
+                case GGML_TYPE_RQ6:   used[3] = true; break;
                 default: break;
             }
         }
@@ -3849,7 +3858,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             gguf_set_val_str(ctx_outs[0].get(), kv.key, pattern);
         }
         if (params->imatrix && any_rq) {
-            LLAMA_LOG_WARN("%s: importance matrix is ignored for RQ2/RQ3/RQ4/RQFP4 tensors (no rotated-domain weighting)\n", __func__);
+            LLAMA_LOG_WARN("%s: importance matrix is ignored for RQ2/RQ3/RQ4/RQFP4/RQ6 tensors (no rotated-domain weighting)\n", __func__);
         }
     }
 

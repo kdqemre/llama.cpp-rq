@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "rq6-signs.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -134,7 +135,45 @@ struct rms_norm_convert_dst {
     int64_t     stride_row     = 0;
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
+    bool        rq6_rotate     = false;
 };
+
+// Rotate a group of 32 float values held as 4 floats on each of 8 consecutive
+// warp lanes (lane8 = lane & 7): apply RQ6 signs then forward WHT-32.
+static __device__ __forceinline__ float4 rq6_wht32_8lanes(float4 v, int lane8) {
+    const int base = 4 * lane8;
+    v.x *= ggml_cuda_rq6_signs_dev[base + 0];
+    v.y *= ggml_cuda_rq6_signs_dev[base + 1];
+    v.z *= ggml_cuda_rq6_signs_dev[base + 2];
+    v.w *= ggml_cuda_rq6_signs_dev[base + 3];
+
+    // stages 1,2 (inside the 4 values of this lane)
+    const float y0 = v.x + v.y, y1 = v.x - v.y;
+    const float y2 = v.z + v.w, y3 = v.z - v.w;
+    float4 u = make_float4(y0 + y2, y1 + y3, y0 - y2, y1 - y3);
+
+    // stages 4,8,16 (across the 8-lane group: bits 2,3,4 of the 32 index)
+    float4 o = make_float4(__shfl_xor_sync(0xFFFFFFFFu, u.x, 1, 8),
+                           __shfl_xor_sync(0xFFFFFFFFu, u.y, 1, 8),
+                           __shfl_xor_sync(0xFFFFFFFFu, u.z, 1, 8),
+                           __shfl_xor_sync(0xFFFFFFFFu, u.w, 1, 8));
+    u = (lane8 & 1) ? make_float4(o.x - u.x, o.y - u.y, o.z - u.z, o.w - u.w)
+                    : make_float4(o.x + u.x, o.y + u.y, o.z + u.z, o.w + u.w);
+    o = make_float4(__shfl_xor_sync(0xFFFFFFFFu, u.x, 2, 8),
+                    __shfl_xor_sync(0xFFFFFFFFu, u.y, 2, 8),
+                    __shfl_xor_sync(0xFFFFFFFFu, u.z, 2, 8),
+                    __shfl_xor_sync(0xFFFFFFFFu, u.w, 2, 8));
+    u = (lane8 & 2) ? make_float4(o.x - u.x, o.y - u.y, o.z - u.z, o.w - u.w)
+                    : make_float4(o.x + u.x, o.y + u.y, o.z + u.z, o.w + u.w);
+    o = make_float4(__shfl_xor_sync(0xFFFFFFFFu, u.x, 4, 8),
+                    __shfl_xor_sync(0xFFFFFFFFu, u.y, 4, 8),
+                    __shfl_xor_sync(0xFFFFFFFFu, u.z, 4, 8),
+                    __shfl_xor_sync(0xFFFFFFFFu, u.w, 4, 8));
+    u = (lane8 & 4) ? make_float4(o.x - u.x, o.y - u.y, o.z - u.z, o.w - u.w)
+                    : make_float4(o.x + u.x, o.y + u.y, o.z + u.z, o.w + u.w);
+    static constexpr float inv_sqrt32 = 0.1767766952966369f;
+    return make_float4(u.x * inv_sqrt32, u.y * inv_sqrt32, u.z * inv_sqrt32, u.w * inv_sqrt32);
+}
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
@@ -267,6 +306,9 @@ static __global__ void rms_norm_f32(const T *     x,
                             // quantize the value after the cast to T
                             v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
                                             ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
+                        }
+                        if (convert.rq6_rotate) {
+                            v = rq6_wht32_8lanes(v, tid & 7);
                         }
 
                         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -1006,6 +1048,10 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
+        convert.rq6_rotate     = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6) != 0;
+        if (convert.rq6_rotate) {
+            ggml_cuda_rq6_init_signs();
+        }
 
         if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {

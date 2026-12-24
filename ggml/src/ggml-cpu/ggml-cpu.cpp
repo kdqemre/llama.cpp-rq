@@ -432,7 +432,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 
     const auto is_rq = [](ggml_type type) {
         return type == GGML_TYPE_RQ2 || type == GGML_TYPE_RQ3 || type == GGML_TYPE_RQ3P16 ||
-               type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQFP4 || type == GGML_TYPE_RQ8;
+               type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQ6 || type == GGML_TYPE_RQFP4 || type == GGML_TYPE_RQ8;
     };
     const auto is_rq_or_q8rot = [&](ggml_type type) {
         return is_rq(type) || (type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled());

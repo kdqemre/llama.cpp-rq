@@ -35,8 +35,8 @@
 
 static constexpr bool ggml_cuda_is_rq_type(const enum ggml_type type) {
     return type == GGML_TYPE_RQ2 || type == GGML_TYPE_RQ3 ||
-           type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQFP4 ||
-           type == GGML_TYPE_RQ3P16;
+           type == GGML_TYPE_RQ4 || type == GGML_TYPE_RQ6 ||
+           type == GGML_TYPE_RQFP4 || type == GGML_TYPE_RQ3P16;
 }
 
 #define STRINGIZE_IMPL(...) #__VA_ARGS__

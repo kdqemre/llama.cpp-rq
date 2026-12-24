@@ -271,7 +271,8 @@ extern "C" {
         GGML_TYPE_MXFP8 = 151, // OCP MXFP8: E4M3FN codes + E8M0 scale per 32 values (33 B / 32 = 8.25 bpw)
         GGML_TYPE_MXINT8 = 152, // 8-bit microscaled codec: signed int8 codes + 8-bit E4M4-style scale per 32 values (33 B / 32 = 8.25 bpw)
         GGML_TYPE_RQ8 = 153, // Rotated Quant 8-bit: Q8_0 blocks (34 B/32) stored in the RQ4-H32/sign rotated basis
-        GGML_TYPE_COUNT   = 154, // must stay greater than every type id
+        GGML_TYPE_RQ6 = 154, // Rotated Quant 6-bit: Q6_K blocks (210 B/256) in the WHT-32/sign rotated basis
+        GGML_TYPE_COUNT   = 155, // must stay greater than every type id
     };
 
     // [TAG_GGML_PREC]

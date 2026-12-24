@@ -8,6 +8,8 @@
 #include "rq4-signs.cuh"
 #include "rq3-signs.cuh"
 #include "rq2-signs.cuh"
+#include "rq6-signs.cuh"
+#include "rq6-rotate.cuh"
 
 #include <cstdint>
 
@@ -574,6 +576,16 @@ static void dequantize_row_q6_K_cuda(const void * vx, dst_t * y, const int64_t k
 }
 
 template<typename dst_t>
+static void dequantize_row_rq6_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    ggml_cuda_rq6_init_signs();
+    dequantize_row_q6_K_cuda(vx, y, k, stream);
+    if (k > 0) {
+        const int64_t groups = k / 32;
+        rq6_inv_wht_flat<dst_t><<<(int) ((groups + 7) / 8), 256, 0, stream>>>(y, k);
+    }
+}
+
+template<typename dst_t>
 static void dequantize_row_iq2_xxs_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
     dequantize_block_iq2_xxs<<<nb, 32, 0, stream>>>(vx, y);
@@ -858,6 +870,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
             return dequantize_row_q6_K_cuda;
+        case GGML_TYPE_RQ6:
+            return dequantize_row_rq6_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
         case GGML_TYPE_IQ2_XS:
@@ -939,6 +953,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
             return dequantize_row_q6_K_cuda;
+        case GGML_TYPE_RQ6:
+            return dequantize_row_rq6_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
         case GGML_TYPE_IQ2_XS:
@@ -1017,6 +1033,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
             return dequantize_row_q6_K_cuda;
+        case GGML_TYPE_RQ6:
+            return dequantize_row_rq6_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
         case GGML_TYPE_IQ2_XS:

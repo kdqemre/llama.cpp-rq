@@ -167,6 +167,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_RQ3P16_K_L    = 148, // 3.875 bpw Rotated Quant 3-bit Large (RQ3P16 per-16 affine)
         LLAMA_FTYPE_MOSTLY_RQ8           = 149, // 8.50 bpw Rotated Quant 8-bit (Q8_0 blocks in RQ4-H32/sign basis)
+        LLAMA_FTYPE_MOSTLY_RQ6_K_L       = 151, // 6.5625 bpw Rotated Quant 6-bit Large (Q6_K blocks in WHT-32/sign basis)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

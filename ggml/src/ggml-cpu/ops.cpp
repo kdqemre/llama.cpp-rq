@@ -5070,6 +5070,7 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_RQ3:
         case GGML_TYPE_RQ3P16:
         case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQ6:
         case GGML_TYPE_RQFP4:
         case GGML_TYPE_RQ8:
             {
@@ -5645,6 +5646,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQ6:
         case GGML_TYPE_RQ3:
         case GGML_TYPE_RQ2:
         case GGML_TYPE_RQ3P16:
@@ -6383,6 +6385,7 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_RQ3:
         case GGML_TYPE_RQ3P16:
         case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQ6:
         case GGML_TYPE_RQFP4:
         case GGML_TYPE_RQ8:
         case GGML_TYPE_COUNT:

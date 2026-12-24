@@ -50,8 +50,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
-    if (ggml_cuda_is_rq_type(ffn_up->src[0]->type) || ggml_rq_is_q8_rot_type(ffn_up->src[0]->type) ||
-        ggml_cuda_is_rq_type(ffn_gate->src[0]->type) || ggml_rq_is_q8_rot_type(ffn_gate->src[0]->type)) {
+    if ((ggml_cuda_is_rq_type(ffn_up->src[0]->type) && ffn_up->src[0]->type != GGML_TYPE_RQ6) ||
+        ggml_rq_is_q8_rot_type(ffn_up->src[0]->type) ||
+        (ggml_cuda_is_rq_type(ffn_gate->src[0]->type) && ffn_gate->src[0]->type != GGML_TYPE_RQ6) ||
+        ggml_rq_is_q8_rot_type(ffn_gate->src[0]->type)) {
         return false;
     }
 
@@ -166,7 +168,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    if (ggml_cuda_is_rq_type(src0->type) || ggml_rq_is_q8_rot_type(src0->type)) {
+    if ((ggml_cuda_is_rq_type(src0->type) && src0->type != GGML_TYPE_RQ6) ||
+        ggml_rq_is_q8_rot_type(src0->type)) {
         return false;
     }
 
@@ -287,6 +290,10 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (ggml_cuda_is_rq_type(up->src[0]->type) || ggml_rq_is_q8_rot_type(up->src[0]->type) ||
+        ggml_cuda_is_rq_type(gate->src[0]->type) || ggml_rq_is_q8_rot_type(gate->src[0]->type)) {
+        return false;
+    }
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;
@@ -2856,6 +2863,8 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     struct producer_info {
         int norm; // the RMS_NORM, the MUL is norm + 1
         int last; // the last node that may read the converted rows, -1 if none
+        bool has_rq6 = false;
+        bool has_other = false;
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2873,7 +2882,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        producers[mul] = { i, -1, false, false };
     }
 
     if (producers.empty()) {
@@ -2893,17 +2902,23 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         auto it = producers.find(ggml_cuda_convert_producer(src1));
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            if (src0->type == GGML_TYPE_RQ6) {
+                it->second.has_rq6 = true;
+            } else {
+                it->second.has_other = true;
+            }
         }
     }
 
     for (auto & [producer, info] : producers) {
-        if (info.last < 0) {
+        if (info.last < 0 || (info.has_rq6 && info.has_other)) {
             continue;
         }
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6, info.has_rq6 ? 1 : 0);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }

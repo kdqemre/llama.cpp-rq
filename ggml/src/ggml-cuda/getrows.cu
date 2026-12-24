@@ -7,6 +7,8 @@
 #include "rq4-signs.cuh"
 #include "rq3-signs.cuh"
 #include "rq2-signs.cuh"
+#include "rq6-signs.cuh"
+#include "rq6-rotate.cuh"
 
 
 __constant__ static const float rq4_centroids_getrows_cuda[16] = {
@@ -749,6 +751,17 @@ static void ggml_cuda_get_rows_switch_src0_type(
         case GGML_TYPE_Q6_K:
             get_rows_cuda_kq<64, dst_t, dequantize_q6_K<dst_t>>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_RQ6:
+            {
+                ggml_cuda_rq6_init_signs();
+                get_rows_cuda_kq<64, dst_t, dequantize_q6_K<dst_t>>(src0_d, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+                const int64_t groups = ne00 / 32;
+                const dim3 blocks((groups + 7) / 8, (unsigned) ne10, (unsigned) MIN(ne11*ne12, (int64_t) UINT16_MAX));
+                rq6_inv_wht_rows<dst_t><<<blocks, 256, 0, stream>>>(dst_d, ne00, ne10, ne11, ne12,
+                    nb1 / sizeof(dst_t), nb2 / sizeof(dst_t), nb3 / sizeof(dst_t));
+            }
             break;
         case GGML_TYPE_IQ2_XXS:
             get_rows_cuda_kq<32, dst_t, dequantize_iq2_xxs<dst_t>>(src0_d, src1_d, dst_d,

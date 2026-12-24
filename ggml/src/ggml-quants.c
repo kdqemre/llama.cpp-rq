@@ -5922,6 +5922,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             { VALIDATE_ROW_DATA_DM_F16_IMPL(block_rq3p16, data, nb, d, dmin); } break;
         case GGML_TYPE_RQ8:
             { VALIDATE_ROW_DATA_D_F16_IMPL(block_q8_0, data, nb); } break;
+        case GGML_TYPE_RQ6:
+            { VALIDATE_ROW_DATA_D_F16_IMPL(block_q6_K, data, nb); } break;
         case GGML_TYPE_Q5_K:
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_q5_K, data, nb, d, dmin);
@@ -6240,6 +6242,82 @@ size_t quantize_rq8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, i
 }
 
 // ===========================================================================
+// TurboQuant RQ6: WHT-32 + byte-identical Q6_K layout (210 B / 256 = 6.5625 bpw).
+// A distinct RQ6 sign mask is available via rq.signs.rq6 / RQ6_SIGNS; the
+// default is the validated RQ6 mask from the Phase 3 Track-3 study.
+// ===========================================================================
+// Default selected by the RQ6 sign sweep on 0.8B EN/TR/OOD KLD and the
+// 19-prompt capability suite. The rnd3 mask keeps the 17/19 capability score
+// of Q6_K while improving mean KLD across all three held-out corpora.
+const float RQ6_SIGNS[32] = {
+    +1.0f, +1.0f, +1.0f, -1.0f, -1.0f, +1.0f, +1.0f, -1.0f,
+    -1.0f, +1.0f, +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f,
+    +1.0f, -1.0f, +1.0f, +1.0f, +1.0f, +1.0f, -1.0f, +1.0f,
+    -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, +1.0f, -1.0f,
+};
+
+GGML_API const float * rq6_signs_ptr(void) {
+    return rq_signs_effective(GGML_TYPE_RQ6);
+}
+
+static void rq6_rht_forward(const float * GGML_RESTRICT in, float * GGML_RESTRICT out) {
+    const float * signs = rq6_signs_ptr();
+    for (int i = 0; i < 32; i++) out[i] = in[i] * signs[i];
+    for (int step = 1; step < 32; step <<= 1) {
+        for (int i = 0; i < 32; i += step << 1) {
+            for (int j = i; j < i + step; j++) {
+                float a = out[j], b = out[j + step];
+                out[j] = a + b; out[j + step] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / sqrtf(32.0f);
+    for (int i = 0; i < 32; i++) out[i] *= norm;
+}
+
+static void rq6_rht_inverse(const float * GGML_RESTRICT in, float * GGML_RESTRICT out) {
+    for (int i = 0; i < 32; i++) out[i] = in[i];
+    for (int step = 1; step < 32; step <<= 1) {
+        for (int i = 0; i < 32; i += step << 1) {
+            for (int j = i; j < i + step; j++) {
+                float a = out[j], b = out[j + step];
+                out[j] = a + b; out[j + step] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / sqrtf(32.0f);
+    const float * signs = rq6_signs_ptr();
+    for (int i = 0; i < 32; i++) out[i] *= norm * signs[i];
+}
+
+void quantize_row_rq6_ref(const float * GGML_RESTRICT x, block_rq6 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_RQ6 == 0);
+    const int64_t nb = k / QK_RQ6;
+    float rot[QK_RQ6];
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < QK_RQ6; j += 32) rq6_rht_forward(x + i*QK_RQ6 + j, rot + j);
+        quantize_row_q6_K_ref(rot, y + i, QK_RQ6);
+    }
+}
+
+void dequantize_row_rq6(const block_rq6 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_RQ6 == 0);
+    const int64_t nb = k / QK_RQ6;
+    for (int64_t i = 0; i < nb; ++i) {
+        dequantize_row_q6_K(x + i, y + i*QK_RQ6, QK_RQ6);
+        for (int j = 0; j < QK_RQ6; j += 32) rq6_rht_inverse(y + i*QK_RQ6 + j, y + i*QK_RQ6 + j);
+    }
+}
+
+size_t quantize_rq6(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    assert(n_per_row % QK_RQ6 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_RQ6, n_per_row);
+    quantize_row_rq6_ref(src, dst, (int64_t) nrow * n_per_row);
+    return nrow * row_size;
+}
+
+// ===========================================================================
 //
 // TurboQuant RQ3: WHT rotation + 3-bit scale+min uniform fit (3.5 bpw)
 // The direct 3-bit analog of RQ4: same WHT math, same scale+min recipe via
@@ -6454,10 +6532,11 @@ struct rq_signs_slot {
     bool          in_use;
 };
 
-static struct rq_signs_slot rq_signs_slots[3] = {
+static struct rq_signs_slot rq_signs_slots[4] = {
     { RQ2_SIGNS, "RQ2_SIGNS", { 0 }, { 0 }, false, false, false },
     { RQ3_SIGNS, "RQ3_SIGNS", { 0 }, { 0 }, false, false, false },
     { RQ4_SIGNS, "RQ4_SIGNS", { 0 }, { 0 }, false, false, false },
+    { RQ6_SIGNS, "RQ6_SIGNS", { 0 }, { 0 }, false, false, false },
 };
 
 static struct rq_signs_slot * rq_signs_slot_for(enum ggml_type type) {
@@ -6468,6 +6547,7 @@ static struct rq_signs_slot * rq_signs_slot_for(enum ggml_type type) {
         case GGML_TYPE_RQ4:
         case GGML_TYPE_RQFP4:
         case GGML_TYPE_RQ8:   return &rq_signs_slots[2];
+        case GGML_TYPE_RQ6:   return &rq_signs_slots[3];
         default:              return NULL;
     }
 }
@@ -6489,7 +6569,7 @@ static bool rq_signs_parse(const char * s, float out[32]) {
     return true;
 }
 
-static _Atomic(const float *) rq_signs_cached[3];
+static _Atomic(const float *) rq_signs_cached[4];
 
 static const float * rq_signs_effective(enum ggml_type type) {
     struct rq_signs_slot * slot = rq_signs_slot_for(type);

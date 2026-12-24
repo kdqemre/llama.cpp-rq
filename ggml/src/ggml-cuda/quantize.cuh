@@ -21,7 +21,7 @@ void quantize_row_q8_1_cuda(
 void quantize_mmq_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, bool rq4_rotate, bool rq3_signs, bool rq2_signs, cudaStream_t stream);
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, bool rq4_rotate, bool rq3_signs, bool rq2_signs, bool rq6_signs, cudaStream_t stream);
 
 // src1 of the few-row MMQ in the layout of the MMA fragments. Per channel, 256 values and group of MMQ_FEW_NCOLS columns:
 //   qs: int4[4][32], [j][lane] holds the B fragments of sub-blocks 2j and 2j+1 of lane (g, t): the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of column g.
@@ -138,4 +138,5 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     bool            rq4_rotate,
                                     bool            rq3_signs,
                                     bool            rq2_signs,
+                                    bool            rq6_signs,
                                     cudaStream_t    stream);
