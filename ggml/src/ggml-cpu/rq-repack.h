@@ -51,16 +51,14 @@ struct block_rqfp4x8 {
 };
 static_assert(sizeof(block_rqfp4x8) == 320, "block_rqfp4x8 size");
 
-// 8-row x 256-weight expanded-byte layout for RQ6 (Q6_K blocks in WHT-32 basis).
-// q stores the unsigned 0..63 Q6_K code per weight (q_signed = q - 32) in
-// VNNI-friendly groups: q[chunk][row][4], 4 consecutive K values per row.
-struct alignas(32) block_rq6x8 {
-    uint8_t  q[64][8][4];    // 2048 B: 64 x (8 rows x 4 K), byte-expanded for VNNI
-    int8_t   scales[16][8];  // 128 B: 16 per-row Q6_K sub-block scales
-    uint16_t d[8];           // 16 B: raw FP16 super-block scales
-    uint8_t  pad[16];        // keep 32-byte tile alignment
+// RQ6 stays in the native compact block_q6_K layout (8 x 210 B = 1680 B per
+// 8-row x 256-weight tile), matching Q6_K's storage footprint. The bytes are
+// copied losslessly; activation rotation/quantization is handled separately.
+static constexpr size_t RQ6_BLOCK_BYTES = 210;
+struct alignas(16) block_rq6x8 {
+    uint8_t b[8][RQ6_BLOCK_BYTES];
 };
-static_assert(sizeof(block_rq6x8) == 2208, "block_rq6x8 size");
+static_assert(sizeof(block_rq6x8) == 1680, "block_rq6x8 size");
 
 // 8-row x 32-weight layout for RQ8 (Q8_0 weights with +128 biased bytes).
 struct block_rq8x8 {
@@ -112,6 +110,28 @@ inline size_t packed_tile_bytes(enum ggml_type type, int64_t k) {
         default:              return 0;
     }
 }
+
+// RQ6 activation codec: rotated two-component Q8_K (hi + residual).
+size_t act_q8k_rq6_row_size(int64_t k);
+void quantize_act_q8k_rq6_row(const float * src, void * dst, int64_t k);
+void quantize_act_q8k_rq6_mat4(const float * src, void * dst, int64_t k);
+
+struct act_q8k_rq6_policy {
+    static constexpr int max_chunk_rows = 0;
+    static size_t row_size(int64_t k) { return act_q8k_rq6_row_size(k); }
+    static void from_float(const float * x, void * y, int64_t k) {
+        quantize_act_q8k_rq6_row(x, y, k);
+    }
+    static void quantize_mat4(const float * x, void * y, int64_t k) {
+        quantize_act_q8k_rq6_mat4(x, y, k);
+    }
+    static size_t row_offset(int64_t k, int64_t, int64_t row_start) {
+        return (size_t) (row_start / 8) * packed_tile_bytes(GGML_TYPE_RQ6, k);
+    }
+    static size_t batch_offset(int64_t k, int64_t slice_rows, int64_t, int64_t slice_index) {
+        return (size_t) (((int64_t) slice_index * slice_rows) / 8) * packed_tile_bytes(GGML_TYPE_RQ6, k);
+    }
+};
 size_t alloc_size(const struct ggml_tensor * t);
 int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nrows, int64_t k);
 

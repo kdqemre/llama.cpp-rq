@@ -218,6 +218,23 @@ struct ggml_backend_cuda_context {
     ggml_cuda_rq6_prep_key rq6_prep_key;
     void * rq6_prep_cache_data = nullptr;
     size_t rq6_prep_cache_size = 0;
+    // RQ6 MMQ (prefill) activation cache, valid within one graph_compute call.
+    uint64_t rq6_mmq_generation = 0;
+    cudaStream_t rq6_mmq_stream = nullptr;
+    const void * rq6_mmq_src = nullptr;
+    const void * rq6_mmq_src_data = nullptr;
+    int64_t rq6_mmq_s01 = 0, rq6_mmq_s02 = 0, rq6_mmq_s03 = 0;
+    int64_t rq6_mmq_ne00 = 0, rq6_mmq_ne0 = 0;
+    int64_t rq6_mmq_ne1 = 0, rq6_mmq_ne2 = 0, rq6_mmq_ne3 = 0;
+    int rq6_mmq_src1_type = 0;
+    int rq6_mmq_layout = 0;
+    int rq6_mmq_J = 0;
+    int rq6_mmq_fallback = 0;
+    int rq6_mmq_prec = 0;
+    bool rq6_mmq_native_fp4 = false;
+    void * rq6_mmq_cache_data = nullptr;
+    size_t rq6_mmq_cache_size = 0;
+    bool rq6_mmq_cache_valid = false;
 
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {

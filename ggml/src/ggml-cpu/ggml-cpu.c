@@ -461,8 +461,8 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_RQ6] = {
         .from_float               = NULL,
-        .vec_dot                  = ggml_vec_dot_rq6_f32,
-        .vec_dot_type             = GGML_TYPE_F32,
+        .vec_dot                  = ggml_vec_dot_q6_K_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
     [GGML_TYPE_RQFP4] = {
@@ -1450,6 +1450,7 @@ void ggml_compute_forward_mul_mat(
     enum ggml_type    const vec_dot_type     = type_traits_cpu[src0->type].vec_dot_type;
     ggml_from_float_t const from_float       = type_traits_cpu[vec_dot_type].from_float;
     ggml_from_float_t const from_float_eff   =
+        (src0->type == GGML_TYPE_RQ6 && vec_dot_type == GGML_TYPE_Q8_K) ? quantize_row_q8_K_rq6_rot :
         (ggml_rq_is_q8_rot_type(src0->type) && vec_dot_type == GGML_TYPE_Q8_0)
             ? quantize_row_q8_0_rot : from_float;
     int64_t           const vec_dot_num_rows = type_traits_cpu[src0->type].nrows;
@@ -1817,6 +1818,7 @@ static void ggml_compute_forward_mul_mat_id(
     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
     ggml_from_float_t const from_float_eff =
+        (type == GGML_TYPE_RQ6 && vec_dot_type == GGML_TYPE_Q8_K) ? quantize_row_q8_K_rq6_rot :
         (ggml_rq_is_q8_rot_type(type) && vec_dot_type == GGML_TYPE_Q8_0)
             ? quantize_row_q8_0_rot : from_float;
 

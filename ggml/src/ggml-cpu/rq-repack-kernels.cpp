@@ -6,10 +6,15 @@
 
 #include "rq-repack.h"
 #include "ggml-impl.h"
+#include "quants.h"
 
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -20,6 +25,10 @@ extern "C" void ggml_vec_dot_q8_0_q8_0(int n, float * s, size_t bs,
                                        const void * vy, size_t by, int nrc);
 
 namespace rq_repack {
+struct block_rq6_act {
+    block_q8_K hi;
+};
+static_assert(sizeof(block_rq6_act) == sizeof(block_q8_K), "RQ6 activation size");
 namespace {
 
 enum class rq_kind {
@@ -171,38 +180,8 @@ static void rq_kernel_scalar(int n, float * s, size_t bs, const void * vx,
                 }
             }
         } else if constexpr (K == rq_kind::RQ6) {
-            const block_rq6x8 * btab = (const block_rq6x8 *) vx + (size_t) x * nb;
-            for (int l = 0; l < nb; ++l) {
-                const block_rq6x8 & b = btab[l];
-                float d[8];
-                for (int r = 0; r < 8; ++r) d[r] = rq_half_to_float(b.d[r]);
-                for (int g = 0; g < 16; ++g) {
-                    const int half = g & 1;
-                    for (int m = 0; m < M; ++m) {
-                        const act32 * a = (const act32 *) ((const uint8_t *) vy + (size_t) m * row_stride)
-                                         + l * 8 + (g >> 1);
-                        const float dhi = a->d_hi;
-                        const float dlo = a->d_lo;
-                        const int32_t shi = a->sum_hi[half];
-                        const int32_t slo = a->sum_lo[half];
-                        for (int r = 0; r < 8; ++r) {
-                            int dot_hi = 0, dot_lo = 0;
-                            for (int c = 0; c < 4; ++c) {
-                                const uint8_t * qw = b.q[4 * g + c][r];
-                                const int8_t * qh = a->q_hi + half * 16 + 4 * c;
-                                const int8_t * ql = a->q_lo + half * 16 + 4 * c;
-                                for (int i = 0; i < 4; ++i) {
-                                    dot_hi += (int) qw[i] * (int) qh[i];
-                                    dot_lo += (int) qw[i] * (int) ql[i];
-                                }
-                            }
-                            const float A = dhi * (float) (dot_hi - 32 * shi)
-                                          + dlo * (float) (dot_lo - 32 * slo);
-                            acc[m][r] += d[r] * (float) b.scales[g][r] * A;
-                        }
-                    }
-                }
-            }
+            // RQ6 uses the compact Q8_K path dispatched via rq6_gemv_q8K / rq6_gemm_q8K.
+            (void) s; (void) bs; (void) vy; (void) row_stride;
         } else { // RQ8
             const block_rq8x8 * btab = (const block_rq8x8 *) vx + (size_t) x * nb;
             for (int l = 0; l < nb; ++l) {
@@ -434,37 +413,8 @@ static void rq_kernel_avx2(int n, float * s, size_t bs, const void * vx,
                 }
             }
         } else if constexpr (K == rq_kind::RQ6) {
-            const block_rq6x8 * btab = (const block_rq6x8 *) vx + (size_t) x * nb;
-            for (int l = 0; l < nb; ++l) {
-                const block_rq6x8 & b = btab[l];
-                const __m256 d = rq_f16x8(b.d);
-                for (int g = 0; g < 16; ++g) {
-                    const int half = g & 1;
-                    __m256i dhi_u[M], dlo_u[M];
-                    for (int m = 0; m < M; ++m) {
-                        dhi_u[m] = _mm256_setzero_si256();
-                        dlo_u[m] = _mm256_setzero_si256();
-                    }
-                    for (int c = 0; c < 4; ++c) {
-                        const __m256i w = _mm256_loadu_si256((const __m256i *) &b.q[4 * g + c][0][0]);
-                        for (int m = 0; m < M; ++m) {
-                            const act32 * a = (const act32 *) yrow[m] + l * 8 + (g >> 1);
-                            dhi_u[m] = rq_dpbusd_levels(dhi_u[m], w, rq_bcast4(a->q_hi + half * 16 + 4 * c));
-                            dlo_u[m] = rq_dpbusd_levels(dlo_u[m], w, rq_bcast4(a->q_lo + half * 16 + 4 * c));
-                        }
-                    }
-                    const __m256 coeff = _mm256_mul_ps(d, rq_s8_f32x8(b.scales[g]));
-                    for (int m = 0; m < M; ++m) {
-                        const act32 * a = (const act32 *) yrow[m] + l * 8 + (g >> 1);
-                        const __m256i dhi_s = _mm256_sub_epi32(dhi_u[m], _mm256_set1_epi32(32 * a->sum_hi[half]));
-                        const __m256i dlo_s = _mm256_sub_epi32(dlo_u[m], _mm256_set1_epi32(32 * a->sum_lo[half]));
-                        const __m256 dot = _mm256_add_ps(
-                            _mm256_mul_ps(_mm256_set1_ps(a->d_hi), _mm256_cvtepi32_ps(dhi_s)),
-                            _mm256_mul_ps(_mm256_set1_ps(a->d_lo), _mm256_cvtepi32_ps(dlo_s)));
-                        acc[m] = _mm256_fmadd_ps(coeff, dot, acc[m]);
-                    }
-                }
-            }
+            // RQ6 uses the compact Q8_K path dispatched via rq6_gemv_q8K / rq6_gemm_q8K.
+            (void) s; (void) bs; (void) vy; (void) row_stride;
         } else { // RQ8
             const block_rq8x8 * btab = (const block_rq8x8 *) vx + (size_t) x * nb;
             for (int l = 0; l < nb; ++l) {
@@ -647,6 +597,210 @@ static void rq_gemm_dispatch(int n, float * s, size_t bs, const void * vx,
     }
 }
 
+#if defined(__AVX2__)
+static inline __m128i rq6_scale_shuffle(int i) {
+    static const uint8_t k_shuffle[128] = {
+         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+         4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+         6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+         8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+        10,10,10,10,10,10,10,10,11, 11,11,11,11,11,11,11,
+        12,12,12,12,12,12,12,12,13, 13,13,13,13,13,13,13,
+        14,14,14,14,14,14,14,14,15, 15,15,15,15,15,15,15
+    };
+    return _mm_loadu_si128((const __m128i *) k_shuffle + i);
+}
+
+static inline float rq6_hsum_float8(__m256 x) {
+    __m128 res = _mm256_extractf128_ps(x, 1);
+    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
+}
+
+static inline __m256i rq6_unpack_chunk(const block_q6_K & x, int j, int chunk) {
+    const uint8_t * q4p = x.ql + j * 64;
+    const uint8_t * qhp = x.qh + j * 32;
+    const __m256i q4bits1 = _mm256_loadu_si256((const __m256i *) q4p);
+    const __m256i q4bits2 = _mm256_loadu_si256((const __m256i *) (q4p + 32));
+    const __m256i q4bitsH = _mm256_loadu_si256((const __m256i *) qhp);
+    switch (chunk) {
+        case 0: return _mm256_or_si256(_mm256_and_si256(q4bits1, _mm256_set1_epi8(15)),
+                    _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(3)), 4));
+        case 1: return _mm256_or_si256(_mm256_and_si256(q4bits2, _mm256_set1_epi8(15)),
+                    _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2));
+        case 2: return _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), _mm256_set1_epi8(15)),
+                    _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48)));
+        default: return _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), _mm256_set1_epi8(15)),
+                    _mm256_srli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64)), 2));
+    }
+}
+
+static __attribute__((noinline, optimize("no-unroll-loops,no-peel-loops"))) void rq6_tile_row_dot_m1_full_avx2(
+        const block_rq6x8 * tx, int nb, int r, const block_rq6_act * y, __m256 & acc) {
+    for (int l = 0; l < nb; ++l) {
+        const block_q6_K & x = *(const block_q6_K *) tx[l].b[r];
+        const __m128i scales = _mm_loadu_si128((const __m128i *) x.scales);
+        __m256i sumi = _mm256_setzero_si256();
+#pragma GCC unroll 1
+        for (int j = 0; j < QK_K / 128; ++j) {
+            for (int c = 0; c < 4; ++c) {
+                const int off = (4 * j + c) * 32;
+                const __m256i w = rq6_unpack_chunk(x, j, c);
+                const __m256i sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, rq6_scale_shuffle(4 * j + c)));
+                const __m256i qh = _mm256_loadu_si256((const __m256i *) (y[l].hi.qs + off));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(sc, _mm256_maddubs_epi16(w, qh)));
+            }
+        }
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
+        const __m256i bias = _mm256_slli_epi32(_mm256_madd_epi16(
+                _mm256_loadu_si256((const __m256i *) y[l].hi.bsums), scales_16), 5);
+        const float xd = rq_half_to_float(x.d);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(y[l].hi.d * xd),
+                              _mm256_cvtepi32_ps(_mm256_sub_epi32(sumi, bias)), acc);
+    }
+}
+
+static __attribute__((noinline, optimize("no-unroll-loops,no-peel-loops"))) void rq6_tile_row_dot_m4_full_avx2(
+        const block_rq6x8 * tx, int nb, int r,
+        const block_rq6_act * y0, const block_rq6_act * y1,
+        const block_rq6_act * y2, const block_rq6_act * y3, float out[4]) {
+    volatile float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    const __m256i m15 = _mm256_set1_epi8(15);
+    const __m256i m3  = _mm256_set1_epi8(3);
+    const __m256i m12 = _mm256_set1_epi8(12);
+    const __m256i m48 = _mm256_set1_epi8(48);
+    const __m256i m64 = _mm256_set1_epi8(-64);
+#define RQ6_APPLY4(W, SC, OFF) do { \
+        __m256i q; \
+        q = _mm256_loadu_si256((const __m256i *) (y0[l].hi.qs + (OFF))); \
+        s0 = _mm256_add_epi32(s0, _mm256_madd_epi16((SC), _mm256_maddubs_epi16((W), q))); \
+        q = _mm256_loadu_si256((const __m256i *) (y1[l].hi.qs + (OFF))); \
+        s1 = _mm256_add_epi32(s1, _mm256_madd_epi16((SC), _mm256_maddubs_epi16((W), q))); \
+        q = _mm256_loadu_si256((const __m256i *) (y2[l].hi.qs + (OFF))); \
+        s2 = _mm256_add_epi32(s2, _mm256_madd_epi16((SC), _mm256_maddubs_epi16((W), q))); \
+        q = _mm256_loadu_si256((const __m256i *) (y3[l].hi.qs + (OFF))); \
+        s3 = _mm256_add_epi32(s3, _mm256_madd_epi16((SC), _mm256_maddubs_epi16((W), q))); \
+    } while (0)
+    for (int l = 0; l < nb; ++l) {
+        const block_q6_K & x = *(const block_q6_K *) tx[l].b[r];
+        const __m128i scales = _mm_loadu_si128((const __m128i *) x.scales);
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        __m256i s2 = _mm256_setzero_si256();
+        __m256i s3 = _mm256_setzero_si256();
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m256i b1 = _mm256_loadu_si256((const __m256i *) (x.ql + j * 64));
+            const __m256i b2 = _mm256_loadu_si256((const __m256i *) (x.ql + j * 64 + 32));
+            const __m256i bH = _mm256_loadu_si256((const __m256i *) (x.qh + j * 32));
+            {
+                __m256i w = _mm256_or_si256(_mm256_and_si256(b1, m15),
+                            _mm256_slli_epi16(_mm256_and_si256(bH, m3), 4));
+                __m256i sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, rq6_scale_shuffle(4 * j + 0)));
+                RQ6_APPLY4(w, sc, (4 * j + 0) * 32);
+                asm volatile("" : "+x"(s0), "+x"(s1), "+x"(s2), "+x"(s3));
+            }
+            {
+                __m256i w = _mm256_or_si256(_mm256_and_si256(b2, m15),
+                            _mm256_slli_epi16(_mm256_and_si256(bH, m12), 2));
+                __m256i sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, rq6_scale_shuffle(4 * j + 1)));
+                RQ6_APPLY4(w, sc, (4 * j + 1) * 32);
+                asm volatile("" : "+x"(s0), "+x"(s1), "+x"(s2), "+x"(s3));
+            }
+            {
+                __m256i w = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b1, 4), m15),
+                            _mm256_and_si256(bH, m48));
+                __m256i sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, rq6_scale_shuffle(4 * j + 2)));
+                RQ6_APPLY4(w, sc, (4 * j + 2) * 32);
+                asm volatile("" : "+x"(s0), "+x"(s1), "+x"(s2), "+x"(s3));
+            }
+            {
+                __m256i w = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b2, 4), m15),
+                            _mm256_srli_epi16(_mm256_and_si256(bH, m64), 2));
+                __m256i sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, rq6_scale_shuffle(4 * j + 3)));
+                RQ6_APPLY4(w, sc, (4 * j + 3) * 32);
+                asm volatile("" : "+x"(s0), "+x"(s1), "+x"(s2), "+x"(s3));
+            }
+        }
+#undef RQ6_APPLY4
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
+        const __m256i b0 = _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y0[l].hi.bsums), scales_16), 5);
+        const __m256i b1 = _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y1[l].hi.bsums), scales_16), 5);
+        const __m256i b2 = _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y2[l].hi.bsums), scales_16), 5);
+        const __m256i b3 = _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y3[l].hi.bsums), scales_16), 5);
+        const float xd = rq_half_to_float(x.d);
+        o0 += rq6_hsum_float8(_mm256_cvtepi32_ps(_mm256_sub_epi32(s0, b0))) * (y0[l].hi.d * xd);
+        o1 += rq6_hsum_float8(_mm256_cvtepi32_ps(_mm256_sub_epi32(s1, b1))) * (y1[l].hi.d * xd);
+        o2 += rq6_hsum_float8(_mm256_cvtepi32_ps(_mm256_sub_epi32(s2, b2))) * (y2[l].hi.d * xd);
+        o3 += rq6_hsum_float8(_mm256_cvtepi32_ps(_mm256_sub_epi32(s3, b3))) * (y3[l].hi.d * xd);
+    }
+    out[0] = o0; out[1] = o1; out[2] = o2; out[3] = o3;
+}
+#endif
+
+static void rq6_gemv_q8K(int n, float * s, size_t bs, const void * vx,
+                         const void * vy, int nr, int nc) {
+    assert(nr == 1);
+    assert(n % QK_RQ6 == 0);
+    (void) bs;
+    const int nb = n / QK_RQ6;
+    const block_q6_K * w = (const block_q6_K *) vx;
+    const block_q8_K * a = (const block_q8_K *) vy;
+    for (int r = 0; r < nc; ++r) {
+        float v = 0.0f;
+        ggml_vec_dot_q6_K_q8_K(n, &v, 0, w + (size_t) r * nb, 0, a, 0, 1);
+        s[r] = v;
+    }
+}
+
+struct Rq6GemmTimer {
+    std::atomic<long long> ns{0};
+    std::atomic<long long> calls{0};
+    ~Rq6GemmTimer() {
+        if (std::getenv("RQ6_TIMING")) {
+            std::fprintf(stderr, "[RQ6_TIMING] gemm calls=%lld ns=%lld\n",
+                         calls.load(), ns.load());
+        }
+    }
+};
+static Rq6GemmTimer g_rq6_gemm_timer;
+
+static void rq6_gemm_q8K(int n, float * s, size_t bs, const void * vx,
+                         const void * vy, int nr, int nc, size_t row_stride) {
+    auto t0 = std::chrono::steady_clock::now();
+    struct Scope {
+        std::chrono::steady_clock::time_point t0;
+        ~Scope() {
+            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            g_rq6_gemm_timer.ns.fetch_add(ns, std::memory_order_relaxed);
+            g_rq6_gemm_timer.calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    } sc{t0};
+    (void) sc;
+    assert(n % QK_RQ6 == 0);
+    const int nb = n / QK_RQ6;
+    const block_q6_K * w = (const block_q6_K *) vx;
+    const uint8_t * ybase = (const uint8_t *) vy;
+    for (int m0 = 0; m0 < nr; m0 += 16) {
+        const int m1 = (m0 + 16 < nr) ? m0 + 16 : nr;
+        for (int r0 = 0; r0 < nc; r0 += 16) {
+            const int r1 = (r0 + 16 < nc) ? r0 + 16 : nc;
+            for (int m = m0; m < m1; ++m) {
+                const block_q8_K * y = (const block_q8_K *) (ybase + (size_t) m * row_stride);
+                float * out = s + (size_t) m * bs;
+                for (int r = r0; r < r1; ++r) {
+                    float v = 0.0f;
+                    ggml_vec_dot_q6_K_q8_K(n, &v, 0, w + (size_t) r * nb, 0, y, 0, 1);
+                    out[r] = v;
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 void gemv(enum ggml_type type, int n, float * s, size_t bs, const void * vx,
@@ -669,7 +823,7 @@ void gemv(enum ggml_type type, int n, float * s, size_t bs, const void * vx,
             break;
         case GGML_TYPE_RQ6:
             assert(n % 256 == 0);
-            rq_gemv_dispatch<rq_kind::RQ6>(n, s, bs, vx, vy, nr, nc);
+            rq6_gemv_q8K(n, s, bs, vx, vy, nr, nc);
             break;
         case GGML_TYPE_RQ8:
             assert(n % 32 == 0);
@@ -701,7 +855,7 @@ void gemm(enum ggml_type type, int n, float * s, size_t bs, const void * vx,
             break;
         case GGML_TYPE_RQ6:
             assert(n % 256 == 0);
-            rq_gemm_dispatch<rq_kind::RQ6>(n, s, bs, vx, vy, nr, nc);
+            rq6_gemm_q8K(n, s, bs, vx, vy, nr, nc, (size_t) (n / QK_RQ6) * sizeof(block_rq6_act));
             break;
         case GGML_TYPE_RQ8:
             assert(n % 32 == 0);

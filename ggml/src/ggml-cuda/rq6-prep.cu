@@ -67,7 +67,6 @@ static __global__ void rq6_prep_act_kernel(
         val = (lane & step) ? (other - val) : (other + val);
     }
     static constexpr float inv_sqrt32 = 0.1767766952966369f;
-    val *= inv_sqrt32;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(val))));
@@ -79,7 +78,7 @@ static __global__ void rq6_prep_act_kernel(
 
     y[ib].qs[lane] = q;
     if (lane == 0) {
-        y[ib].ds = make_half2(d, 0.0f);
+        y[ib].ds = make_half2(d * inv_sqrt32, 0.0f);
     }
 }
 

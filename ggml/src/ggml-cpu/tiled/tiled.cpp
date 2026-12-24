@@ -14,6 +14,24 @@
 #include <cstring>
 
 #include <mutex>
+#include <vector>
+#include <cstdint>
+
+extern "C" void quantize_row_q8_K_rq6_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+extern "C" uint64_t ggml_cpu_rq6_act_generation(void);
+
+struct rq6_act_cache_entry {
+    uint64_t generation = 0;
+    const void * tensor = nullptr;
+    const void * data = nullptr;
+    int64_t ne10 = 0, ne11 = 0, ne12 = 0, ne13 = 0;
+    int64_t s11 = 0, s12 = 0, s13 = 0;
+    int64_t bs = 0, nbw0 = 0;
+    int nth = 0, ith = 0;
+    size_t nblocks = 0;
+    std::vector<uint8_t> blocks;
+};
+static thread_local rq6_act_cache_entry g_rq6_act_cache;
 
 #define UNUSED GGML_UNUSED
 
@@ -618,6 +636,7 @@ static bool ggml_tiled_supported(const ggml_tensor * dst) {
     }
     // Supported quant types for src0
     switch (src0->type) {
+        case GGML_TYPE_RQ6:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q4_K:
@@ -1042,7 +1061,10 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
     const int nth = params->nth;
 
     enum ggml_type      const vec_dot_type = ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
-    ggml_from_float_t   const from_float   = ggml_get_type_traits_cpu(vec_dot_type)->from_float;
+    ggml_from_float_t   const from_float   =
+        (src0->type == GGML_TYPE_RQ6 && vec_dot_type == GGML_TYPE_Q8_K)
+            ? quantize_row_q8_K_rq6_rot
+            : ggml_get_type_traits_cpu(vec_dot_type)->from_float;
 
     GGML_ASSERT(ne0 == ne01);
     GGML_ASSERT(ne1 == ne11);
@@ -1069,17 +1091,63 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    from_float((float *)((char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ne10_block_start*bs*src1->nb[0]),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
-                               (ne10_block_end - ne10_block_start) * bs);
-                }
+        // Flatten (token row, K block) tasks across all threads. For small K
+        // only a few K blocks exist per row, so splitting only K leaves most
+        // threads idle during prefill activation quantization.
+        const int64_t bs = (int64_t) ggml_blck_size(vec_dot_type);
+        const int64_t nblocks = ne10 / bs;
+        const int64_t nrows = ne13 * ne12 * ne11;
+        const int64_t ntasks = nrows * nblocks;
+        const bool rq6_cacheable = src0->type == GGML_TYPE_RQ6 && ne11 > 1 && ith < ntasks;
+        const int64_t n_local = ith < ntasks ? (ntasks - ith + nth - 1) / nth : 0;
+        bool hit = false;
+        rq6_act_cache_entry * cache = &g_rq6_act_cache;
+        if (rq6_cacheable) {
+            const uint64_t gen = ggml_cpu_rq6_act_generation();
+            hit = cache->generation == gen &&
+                  cache->tensor == (const void *) src1 &&
+                  cache->data == src1->data &&
+                  cache->ne10 == ne10 && cache->ne11 == ne11 && cache->ne12 == ne12 && cache->ne13 == ne13 &&
+                  cache->s11 == src1->nb[1] && cache->s12 == src1->nb[2] && cache->s13 == src1->nb[3] &&
+                  cache->bs == bs && cache->nbw0 == (int64_t) nbw0 &&
+                  cache->nth == nth && cache->ith == ith &&
+                  cache->blocks.size() >= (size_t) n_local * nbw0;
+            if (!hit) {
+                cache->blocks.resize((size_t) n_local * nbw0);
             }
+        }
+        int64_t local_idx = 0;
+        for (int64_t task = ith; task < ntasks; task += nth, ++local_idx) {
+            const int64_t ib = task % nblocks;
+            const int64_t row = task / nblocks;
+            const int64_t i11 = row % ne11;
+            const int64_t rem = row / ne11;
+            const int64_t i12 = rem % ne12;
+            const int64_t i13 = rem / ne12;
+            void * dst_block = (void *) (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ib*nbw0);
+            if (rq6_cacheable) {
+                uint8_t * cblk = cache->blocks.data() + (size_t) local_idx * nbw0;
+                if (hit) {
+                    memcpy(dst_block, cblk, nbw0);
+                    continue;
+                }
+                from_float((float *)((char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ib*bs*src1->nb[0]),
+                           dst_block, bs);
+                memcpy(cblk, dst_block, nbw0);
+            } else {
+                from_float((float *)((char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ib*bs*src1->nb[0]),
+                           dst_block, bs);
+            }
+        }
+        if (rq6_cacheable && !hit) {
+            cache->generation = ggml_cpu_rq6_act_generation();
+            cache->tensor = (const void *) src1;
+            cache->data = src1->data;
+            cache->ne10 = ne10; cache->ne11 = ne11; cache->ne12 = ne12; cache->ne13 = ne13;
+            cache->s11 = src1->nb[1]; cache->s12 = src1->nb[2]; cache->s13 = src1->nb[3];
+            cache->bs = bs; cache->nbw0 = (int64_t) nbw0;
+            cache->nth = nth; cache->ith = ith;
+            cache->nblocks = (size_t) n_local;
         }
     }
 
@@ -1172,6 +1240,7 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
                                             int64_t cne1 = 0,
                                             char * scratch = NULL) {
     switch (dst->src[0]->type) {
+        case GGML_TYPE_RQ6:
         case GGML_TYPE_Q6_K:
             return tiled_matmul_dispatch<block_q6_K, 16, false, 32, true>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_Q5_K:

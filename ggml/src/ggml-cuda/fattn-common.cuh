@@ -744,7 +744,8 @@ template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
 template <int DV>
-void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
+void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks,
+        block_q8_1 * q8_dst, int64_t q8_stride, uint32_t sign_mask);
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -1089,6 +1090,39 @@ void launch_fattn(
     );
     CUDA_CHECK(cudaGetLastError());
 
+    block_q8_1 * q8_dst = nullptr;
+    int64_t q8_stride = 0;
+    uint32_t q8_sign_mask = 0;
+    ggml_tensor * q8_scratch = nullptr;
+    int64_t q8_nrows = 0;
+    if (!stream_k && parallel_blocks > 1 && ctx.curr_stream_no == 0 && DV % 32 == 0 &&
+            KQV->type == GGML_TYPE_F32 && KQV->extra != nullptr) {
+        ggml_tensor * scratch = (ggml_tensor *) KQV->extra;
+        const int64_t hidden = KQV->ne[0]*KQV->ne[1];
+        const int64_t nrows = KQV->ne[2]*KQV->ne[3];
+        const int64_t stride = GGML_PAD(hidden, MATRIX_ROW_PADDING)/QK8_1;
+        if (scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == KQV &&
+                (size_t) nrows * stride * sizeof(block_q8_1) <= ggml_nbytes(scratch)) {
+            q8_scratch = scratch;
+            q8_dst = (block_q8_1 *) scratch->data;
+            q8_stride = stride;
+            q8_nrows = nrows;
+            q8_sign_mask = []() {
+                static const uint32_t mask = []() {
+                    uint32_t m = 0;
+                    float h[32];
+                    if (ggml_rq_get_signs(GGML_TYPE_RQ6, h)) {
+                        for (int i = 0; i < 32; ++i) {
+                            if (h[i] >= 0.0f) m |= (1u << i);
+                        }
+                    }
+                    return m;
+                }();
+                return mask;
+            }();
+        }
+    }
+
     if (stream_k) {
         if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
             // Optimized fixup: nblocks_stream_k is a multiple of ntiles_dst, launch one block per tile.
@@ -1132,7 +1166,11 @@ void launch_fattn(
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         launch_fattn_combine_results<DV>(launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
+            q8_dst, q8_stride, q8_sign_mask);
+        if (q8_scratch != nullptr) {
+            ctx.convert_scratch_set(q8_scratch, q8_nrows, GGML_TYPE_Q8_1);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -4663,6 +4663,11 @@ class tensor_traits : public tensor_traits_base {
     }
 
     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if constexpr (PARAM_TYPE == GGML_TYPE_RQ6) {
+            if (op->op == GGML_OP_MUL_MAT && op->src[1]->ne[1] > 3) {
+                return false;
+            }
+        }
         switch (op->op) {
             case GGML_OP_MUL_MAT:
                 forward_mul_mat(params, op);
@@ -5228,7 +5233,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<rq_repack::rq8x8_tag, 8, 8, GGML_TYPE_RQ8,
                                                  rq_repack::act_rq8_policy> rq8_8x8_q8rot;
     static const ggml::cpu::repack::tensor_traits<rq_repack::rq6x8_tag, 8, 8, GGML_TYPE_RQ6,
-                                                 rq_repack::act32_policy<GGML_TYPE_RQ6>> rq6_8x8_act32;
+                                                 rq_repack::act_q8k_rq6_policy> rq6_8x8_act32;
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
@@ -5295,7 +5300,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 if (cur->ne[0] % 64 == 0) return &rqfp4_8x8_act32;
                 break;
             case GGML_TYPE_RQ6:
-                if (cur->ne[0] % 256 == 0) return &rq6_8x8_act32;
+                // Generic CPU path handles RQ6 as rotated Q6_K + rotated Q8_K.
                 break;
             case GGML_TYPE_RQ8:
                 // RQ8 blocks are already native Q8_0; the stock CPU path already

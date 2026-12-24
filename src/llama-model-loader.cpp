@@ -1498,7 +1498,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
             }
-            buft = ggml_backend_dev_buffer_type(cpu_dev);
+            // Mmap cannot back a host buffer; when downgrading, still try CPU
+            // extra buffer types (e.g. CPU_REPACK) before the plain CPU buffer.
+            ggml_backend_buffer_type_t fallback = nullptr;
+            if (buft_list_cpu != nullptr) {
+                for (const auto & cur : *buft_list_cpu) {
+                    if (cur.second == ggml_backend_dev_host_buffer_type(cur.first)) {
+                        continue;
+                    }
+                    if (weight_buft_supported(hparams, t_meta, scale_meta, op, cur.second, cur.first)) {
+                        fallback = cur.second;
+                        break;
+                    }
+                }
+            }
+            buft = fallback ? fallback : ggml_backend_dev_buffer_type(cpu_dev);
         }
 
         if (buft != buft_list->front().second) {

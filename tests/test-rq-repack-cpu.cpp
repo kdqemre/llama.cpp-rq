@@ -204,7 +204,7 @@ static bool act32_equal(const rq_repack::act32 & a, const rq_repack::act32 & b) 
 }
 
 static void test_act32_quantizer_parity() {
-    const enum ggml_type types[] = { GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4, GGML_TYPE_RQ6 };
+    const enum ggml_type types[] = { GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4 };
     for (enum ggml_type type : types) {
         float signs[32];
         if (!ggml_rq_get_signs(type, signs)) {
@@ -415,7 +415,10 @@ static bool compute_pair(ggml_backend_t be,
                 cleanup_side(sides[1]);
                 return false;
             }
-            const bool expect_repack = ggml_cpu_has_avx2() != 0;
+            // RQ6 is intentionally served by the generic rotated-Q6_K path
+            // (including the tiled prefill driver); a null extra is the expected
+            // CPU_REPACK fallback and must still match the raw CPU path.
+            const bool expect_repack = ggml_cpu_has_avx2() != 0 && type != GGML_TYPE_RQ6;
             const bool has_repack    = sides[s].w->extra != nullptr;
             if (has_repack != expect_repack) {
                 err = expect_repack
@@ -518,7 +521,7 @@ static void test_alloc_sizes(ggml_backend_buffer_type_t repack_buft) {
         { GGML_TYPE_RQ4,    "rq4",    true  },
         { GGML_TYPE_RQFP4,  "rqfp4",  false },
         { GGML_TYPE_RQ8,    "rq8",    false },
-        { GGML_TYPE_RQ6,    "rq6",    true  },
+        { GGML_TYPE_RQ6,    "rq6",    false },
     };
     const struct {
         int64_t rows;

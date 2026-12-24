@@ -7,9 +7,15 @@
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "rq-repack.h"
+#include "../ggml-quants.h"
+#include "quants.h"
 
 #include <cmath>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -17,6 +23,10 @@
 extern "C" void quantize_row_q8_0_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 
 namespace rq_repack {
+struct block_rq6_act {
+    block_q8_K hi;
+};
+static_assert(sizeof(block_rq6_act) == sizeof(block_q8_K), "RQ6 activation size");
 
 // ---------------------------------------------------------------------------
 // Small shared helpers
@@ -338,6 +348,63 @@ void quantize_act32_mat4(enum ggml_type type, const float * src, void * dst, int
     }
 }
 
+size_t act_q8k_rq6_row_size(int64_t k) {
+    if (k <= 0 || k % QK_K != 0) {
+        return 0;
+    }
+    return (size_t) (k / QK_K) * sizeof(block_rq6_act);
+}
+
+struct Rq6ActTimer {
+    std::atomic<long long> ns{0};
+    std::atomic<long long> calls{0};
+    ~Rq6ActTimer() {
+        if (std::getenv("RQ6_TIMING")) {
+            std::fprintf(stderr, "[RQ6_TIMING] act calls=%lld ns=%lld\n",
+                         calls.load(), ns.load());
+        }
+    }
+};
+static Rq6ActTimer g_rq6_act_timer;
+
+static void quantize_act_q8k_rq6_row_signs(const float * src, void * dst, int64_t k, const float signs[32]) {
+    auto t0 = std::chrono::steady_clock::now();
+    block_rq6_act * out = (block_rq6_act *) dst;
+    const int64_t nb = k / QK_K;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        float rot[QK_K];
+        for (int j = 0; j < QK_K; j += 32) {
+            rht_forward(src + ib * QK_K + j, rot + j, signs);
+        }
+        quantize_row_q8_K(rot, &out[ib].hi, QK_K);
+    }
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    g_rq6_act_timer.ns.fetch_add(ns, std::memory_order_relaxed);
+    g_rq6_act_timer.calls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void quantize_act_q8k_rq6_row(const float * src, void * dst, int64_t k) {
+    if (!src || !dst || act_q8k_rq6_row_size(k) == 0) {
+        return;
+    }
+    float signs[32];
+    get_signs(GGML_TYPE_RQ6, signs);
+    quantize_act_q8k_rq6_row_signs(src, dst, k, signs);
+}
+
+void quantize_act_q8k_rq6_mat4(const float * src, void * dst, int64_t k) {
+    const size_t rs = act_q8k_rq6_row_size(k);
+    if (!src || !dst || rs == 0) {
+        return;
+    }
+    float signs[32];
+    get_signs(GGML_TYPE_RQ6, signs);
+    for (int r = 0; r < 4; ++r) {
+        quantize_act_q8k_rq6_row_signs(src + (int64_t) r * k, (char *) dst + (size_t) r * rs, k, signs);
+    }
+}
+
 size_t act_q8rot_row_size(int64_t k) {
     if (k <= 0 || k % QK8_0 != 0) {
         return 0;
@@ -444,19 +511,11 @@ static void repack_rqfp4x8_tile(block_rqfp4x8 & out, const block_rqfp4 * src, in
     }
 }
 
+// RQ6 compact tile: lossless copy of 8 native block_q6_K blocks (1680 B).
 static void repack_rq6x8_tile(block_rq6x8 & out, const block_rq6 * src, int64_t nblocks) {
-    memset(&out, 0, sizeof(out));
+    static_assert(sizeof(block_rq6) == RQ6_BLOCK_BYTES, "RQ6 block size");
     for (int r = 0; r < 8; ++r) {
-        const block_rq6 & b = src[r * nblocks];
-        memcpy(&out.d[r], &b.d, sizeof(uint16_t));
-        for (int g = 0; g < 16; ++g) {
-            out.scales[g][r] = b.scales[g];
-        }
-        for (int c = 0; c < 64; ++c) {
-            for (int j = 0; j < 4; ++j) {
-                out.q[c][r][j] = rq6_get_q(b, 4 * c + j);
-            }
-        }
+        memcpy(out.b[r], src + (size_t) r * nblocks, sizeof(block_rq6));
     }
 }
 
@@ -464,7 +523,7 @@ size_t alloc_size(const struct ggml_tensor * t) {
     if (!t) {
         return 0;
     }
-    if (t->type == GGML_TYPE_RQ8) {
+    if (t->type == GGML_TYPE_RQ8 || t->type == GGML_TYPE_RQ6) {
         return ggml_nbytes(t);
     }
     const int64_t k = t->ne[0];
@@ -592,14 +651,7 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
         case GGML_TYPE_RQ6: {
             if (k % QK_RQ6 != 0) return 1;
             const int64_t nb = k / QK_RQ6;
-            const block_rq6 * s = (const block_rq6 *) src;
-            block_rq6x8 * d = (block_rq6x8 *) dst;
-#pragma omp parallel for schedule(static)
-            for (int64_t rt = 0; rt < rowtiles; ++rt) {
-                for (int64_t kb = 0; kb < nb; ++kb) {
-                    repack_rq6x8_tile(d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
-                }
-            }
+            memcpy(dst, src, (size_t) nrows * (size_t) nb * sizeof(block_q6_K));
             return 0;
         }
         default:

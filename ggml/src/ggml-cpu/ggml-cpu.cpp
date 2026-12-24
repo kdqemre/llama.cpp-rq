@@ -167,7 +167,14 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+#include <atomic>
+static std::atomic<uint64_t> g_rq6_cpu_act_generation{1};
+extern "C" uint64_t ggml_cpu_rq6_act_generation(void) {
+    return g_rq6_cpu_act_generation.load(std::memory_order_acquire);
+}
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    g_rq6_cpu_act_generation.fetch_add(1, std::memory_order_release);
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);

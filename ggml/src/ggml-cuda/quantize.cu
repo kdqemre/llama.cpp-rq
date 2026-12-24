@@ -816,7 +816,7 @@ static void quantize_mmq_q8_1_cuda(
     if (rq4_rotate) {
         if (rq3_signs) ggml_cuda_rq3_init_signs();
         else if (rq2_signs) ggml_cuda_rq2_init_signs();
-        else               ggml_cuda_rq4_init_signs();
+        else if (!rq6_signs) ggml_cuda_rq4_init_signs();
     }
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
