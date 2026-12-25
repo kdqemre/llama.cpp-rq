@@ -6290,13 +6290,74 @@ static void rq6_rht_inverse(const float * GGML_RESTRICT in, float * GGML_RESTRIC
     for (int i = 0; i < 32; i++) out[i] *= norm * signs[i];
 }
 
+// RQ6 süperbloğu: WHT-32 sonrası Gaussian-benzeri alt-bloklar için rmse_type=4 (w=sqrt(|x|))
+// kullanılır; x^2 (rmse_type=1) ağırlığının aykırı değerlere aşırı odaklanıp kuyruk KLD'sini
+// şişirmesi önlenir, [-128, 127] kırpma ve sıfır alt-blok (L=32) koruması uygulanır.
+static void quantize_block_rq6_wht(const float * GGML_RESTRICT rot, block_rq6 * GGML_RESTRICT dst) {
+    int8_t L[QK_RQ6];
+    float  scales[QK_RQ6/16];
+    float  max_scale = 0.0f;
+    float  max_abs_scale = 0.0f;
+
+    for (int ib = 0; ib < QK_RQ6/16; ++ib) {
+        const float scale = make_qx_quants(16, 32, rot + 16*ib, L + 16*ib, 4, NULL);
+        scales[ib] = scale;
+        const float abs_scale = fabsf(scale);
+        if (abs_scale > max_abs_scale) {
+            max_abs_scale = abs_scale;
+            max_scale = scale;
+        }
+    }
+
+    if (max_abs_scale < GROUP_MAX_EPS) {
+        memset(dst, 0, sizeof(block_rq6));
+        dst->d = GGML_FP32_TO_FP16(0.f);
+        return;
+    }
+
+    const float iscale = -128.f / max_scale;
+    dst->d = GGML_FP32_TO_FP16(1.f / iscale);
+    const float d_f16 = GGML_FP16_TO_FP32(dst->d);
+
+    for (int ib = 0; ib < QK_RQ6/16; ++ib) {
+        const int s = nearest_int(iscale * scales[ib]);
+        dst->scales[ib] = (int8_t) MAX(-128, MIN(127, s));
+        const float d = d_f16 * (float) dst->scales[ib];
+        if (d == 0.0f) {
+            for (int ii = 0; ii < 16; ++ii) L[16*ib + ii] = 32;
+        } else {
+            const float inv_d = 1.0f / d;
+            for (int ii = 0; ii < 16; ++ii) {
+                int l = nearest_int(rot[16*ib + ii] * inv_d);
+                L[16*ib + ii] = (int8_t) (MAX(-32, MIN(31, l)) + 32);
+            }
+        }
+    }
+
+    uint8_t * GGML_RESTRICT ql = dst->ql;
+    uint8_t * GGML_RESTRICT qh = dst->qh;
+    for (int j = 0; j < QK_RQ6; j += 128) {
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t q1 = L[j + l +  0] & 0xF;
+            const uint8_t q2 = L[j + l + 32] & 0xF;
+            const uint8_t q3 = L[j + l + 64] & 0xF;
+            const uint8_t q4 = L[j + l + 96] & 0xF;
+            ql[l+ 0] = q1 | (q3 << 4);
+            ql[l+32] = q2 | (q4 << 4);
+            qh[l] = (L[j + l] >> 4) | ((L[j + l + 32] >> 4) << 2) | ((L[j + l + 64] >> 4) << 4) | ((L[j + l + 96] >> 4) << 6);
+        }
+        ql += 64;
+        qh += 32;
+    }
+}
+
 void quantize_row_rq6_ref(const float * GGML_RESTRICT x, block_rq6 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_RQ6 == 0);
     const int64_t nb = k / QK_RQ6;
     float rot[QK_RQ6];
     for (int64_t i = 0; i < nb; ++i) {
         for (int j = 0; j < QK_RQ6; j += 32) rq6_rht_forward(x + i*QK_RQ6 + j, rot + j);
-        quantize_row_q6_K_ref(rot, y + i, QK_RQ6);
+        quantize_block_rq6_wht(rot, y + i);
     }
 }
 

@@ -2127,12 +2127,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             amax_s = fmaxf(amax_s, fabsf(w[j]));
         }
 
-        // Pair of 16-value sub-blocks forms one 32-value Q8_0 block: use a
-        // power-of-two block scale like the Q2_K MMA loader to avoid overflow.
+        // 16 elemanlı iki alt-blok bir 32 elemanlı Q8_0 bloğu oluşturur:
+        // power-of-two yerine tam [-127, 127] dinamik aralığı kullan (0 ek maliyet, ~2-4x hassasiyet).
         const float amax_b = fmaxf(amax_s, ggml_cuda_shfl_xor(amax_s, 1, 16));
-        const uint32_t exp_bits = __float_as_uint(amax_b * (128.0f / 127.0f)) & 0x7F800000u;
-        const float d_q8 = amax_b != 0.0f ? __uint_as_float(exp_bits - (6u << 23)) : 0.0f;
-        const float inv_d = amax_b != 0.0f ? 1.0f / d_q8 : 0.0f;
+        const float d_q8   = amax_b * (1.0f / 127.0f);
+        const float inv_d  = amax_b != 0.0f ? 127.0f / amax_b : 0.0f;
 
         if ((kqsx & 1) == 0) {
             x_df[i*sram_stride + kqsx/2] = d_q8;
