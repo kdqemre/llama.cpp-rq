@@ -694,15 +694,11 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
     }
 }
 
-// RQ3 and RQ3P16: flat 3-bit levels, bits 0-1 in qs[gi/4] (shift 2*(gi%4)), bit 2 in hmask[gi/8] (shift gi%8).
+// RQ3 ve RQ3P16: düz 3-bit seviyeler; IMAD/LOP3 hızlı açılımı (rq3_unpack4_i32).
 static __device__ __forceinline__ int rq3_lane4_raw(const uint8_t * qs, const uint8_t * hmask, const int gi) {
     const uint32_t q  = qs[gi >> 2];
-    const uint32_t h  = hmask[gi >> 3];
-    const int      sh = gi & 7;
-#define RQ3_L(qs,j,hb,b) ((uint32_t)((((qs) >> (2*(j))) & 3u) | ((((hb) >> ((b))) & 1u) << 2)))
-    const uint32_t b0 = RQ3_L(q,0,h,sh+0) | (RQ3_L(q,1,h,sh+1) << 8) | (RQ3_L(q,2,h,sh+2) << 16) | (RQ3_L(q,3,h,sh+3) << 24);
-#undef RQ3_L
-    return (int) b0;
+    const uint32_t h4 = (uint32_t) hmask[gi >> 3] >> (gi & 7);
+    return rq3_unpack4_i32(q, h4);
 }
 
 // RQ3: 32-value sub-blocks, 6-bit scale/min like Q4_K.
@@ -840,10 +836,9 @@ static __device__ __forceinline__ void mmq_few_vec_dot_rq3p16(const char * const
     }
 }
 
-// RQ2: flat 2-bit levels, 32-value sub-blocks, 6-bit scale/min like RQ3.
+// RQ2: düz 2-bit seviyeler; IMAD/LOP3 hızlı açılımı (rq2_unpack4_u32).
 static __device__ __forceinline__ int rq2_lane4(const block_rq2 * bx, const int gi) {
-    const uint32_t q = bx->qs[gi >> 2];
-    return (int)((q & 3u) | (((q >> 2) & 3u) << 8) | (((q >> 4) & 3u) << 16) | (((q >> 6) & 3u) << 24));
+    return (int) rq2_unpack4_u32(bx->qs[gi >> 2]);
 }
 
 template <int ncg>
@@ -899,13 +894,18 @@ static __device__ __forceinline__ void mmq_few_vec_dot_rq2(const char * const (&
     }
 }
 
-// RQFP4: uniform 4-bit levels, 64-value blocks with two 32-value (scale,min) pairs.
+// RQFP4: 2B hizalı 16-bit okuma + __byte_perm ile 4 nibble tek işlemde int8 şeritlerine açılır.
 static __device__ __forceinline__ int rqfp4_lane4(const block_rqfp4 * bx, const int s, const int t, const bool hi) {
-    const int b    = s/2;
-    const int half = s%2;
-    const int off  = 16*half + (hi ? 8 : 0) + 2*t;
-    const uint32_t q0 = bx->qs[off], q1 = bx->qs[off+1];
-    return (int)((q0 & 15) | ((q0 >> 4) << 8) | ((q1 & 15) << 16) | ((q1 >> 4) << 24));
+    const int half = s % 2;
+    const int off  = 16 * half + (hi ? 8 : 0) + 2 * t;
+    const uint32_t q16 = *reinterpret_cast<const uint16_t *>(bx->qs + off);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t lo = q16 & 0x0F0Fu;
+    const uint32_t up = (q16 >> 4) & 0x0F0Fu;
+    return (int) __byte_perm(lo, up, 0x5140);
+#else
+    return (int)((q16 & 15u) | (((q16 >> 4) & 15u) << 8) | (((q16 >> 8) & 15u) << 16) | ((q16 >> 12) << 24));
+#endif
 }
 
 template <int ncg>
@@ -1860,10 +1860,20 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
     int4 * src1_q_ptr = nullptr;
     int npairs_max = 0;
+    const bool rq6_rot   = src0->type == GGML_TYPE_RQ6;
+    const bool rq_rotate = src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 ||
+                           src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
+                           src0->type == GGML_TYPE_RQFP4 || rq6_rot || q8_rot;
+    const bool rq3_signs = src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16;
+    const bool rq2_signs = src0->type == GGML_TYPE_RQ2;
+    const uint32_t rq_sign_mask = rq_rotate ? ggml_cuda_rq_get_sign_mask(orig_src0_type) : 0u;
     if (ids) {
         GGML_ASSERT(ids->type == GGML_TYPE_I32);
         GGML_ASSERT(ids->nb[0] == ggml_type_size(ids->type));
         GGML_ASSERT(ne1 == ids->ne[0] && ne13 == 1 && ne3 == 1);
+        if (rq_rotate) {
+            GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        }
 
         const int64_t n_expert_used = ids->ne[0];
         const int64_t n_tokens      = ids->ne[1];
@@ -1878,21 +1888,16 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
         src1_q_ptr = src1_q.get();
+        // MoE MUL_MAT_ID (özellikle ffn_down_exps): tek tüketici olduğu ve atlanan yuvalarda dst sıfırlandığı için önbelleksiz çalışır.
         quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q_ptr, pairs.get(), mmq_few_ds_layout(src0->type),
             ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
-            dst->data, ne0, nb1/nb0, nb2/nb0, dst->type, stream);
+            dst->data, ne0, nb1/nb0, nb2/nb0, dst->type, stream, rq_rotate, rq_sign_mask);
     } else {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
 
         const size_t n_int4 = (size_t) ne12 * ne13 * nunits * ncg * MMQ_FEW_Q8_1_INT4;
         const size_t nbytes = n_int4 * sizeof(int4);
-        const bool rq6_rot   = src0->type == GGML_TYPE_RQ6;
-        const bool rq_rotate = src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 ||
-                               src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
-                               src0->type == GGML_TYPE_RQFP4 || rq6_rot || q8_rot;
-        const bool rq3_signs = src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16;
-        const bool rq2_signs = src0->type == GGML_TYPE_RQ2;
         if (rq_rotate) {
             GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
         }
@@ -1908,7 +1913,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
             key.ne00 = ne10; key.ne0 = ne10;
             key.ne1 = ne11; key.ne2 = ne12; key.ne3 = ne13;
             key.src1_type  = (int) src1->type;
-            key.sign_mask  = ggml_cuda_rq_get_sign_mask(orig_src0_type);
+            key.sign_mask  = rq_sign_mask;
             key.ds_layout  = (int) ds_layout;
             key.kind       = 2; // dense mmq-few
             key.aux        = ncg;
@@ -2048,7 +2053,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         // mmq-few yalnızca MMVQ sınırı aşıldığında (n=9..24) devreye girmelidir.
         case GGML_TYPE_RQ6:    return MMVQ_MAX_BATCH_SIZE + 1;
         case GGML_TYPE_Q8_0:   return 5;
-        case GGML_TYPE_RQ8:    return 5;
+        // RQ8 de RQ6 gibi n<=8 MMVQ yolunda füzyonlu Gate+Up+GLU + rq8_prep_cache kullanır;
+        // mmq-few yalnızca MMVQ sınırı aşıldığında (n=9..24) ve MoE MUL_MAT_ID yolunda devreye girer.
+        case GGML_TYPE_RQ8:    return MMVQ_MAX_BATCH_SIZE + 1;
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;
@@ -2059,10 +2066,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (ggml_cuda_is_rq_type(src0->type) && src0->type != GGML_TYPE_RQ4 &&
         src0->type != GGML_TYPE_RQ3 && src0->type != GGML_TYPE_RQ3P16 &&
         src0->type != GGML_TYPE_RQ2 && src0->type != GGML_TYPE_RQFP4 &&
-        src0->type != GGML_TYPE_RQ6) {
-        return false;
-    }
-    if (ids && ggml_rq_is_q8_rot_type(src0->type)) {
+        src0->type != GGML_TYPE_RQ6 && src0->type != GGML_TYPE_RQ8) {
         return false;
     }
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
@@ -2073,9 +2077,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 ||
         src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4 || src0->type == GGML_TYPE_RQ6 ||
         ggml_rq_is_q8_rot_type(src0->type)) {
-        // Yoğun (dense) yol: in-register WHT+q8_1 hazırlığı ncg=1..3 (n <= 24) aralığının tamamını destekler.
-        // MoE (ids) ve WMMA yolu henüz döndürmeli quantizer içermediği için hariç tutulur.
-        if (ids || mmq_few_use_wmma(cc) || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+        // Yoğun (dense) ve MoE (ids) yollarının ikisi de gömülü WHT-32 + q8_1 hazırlığını destekler.
+        // Yalnızca WMMA (RDNA3/4) hariçtir; ids yolunda ggml_cuda_is_aligned(src1, 16) strided görünümlerde yeterlidir.
+        if (mmq_few_use_wmma(cc) || src1->type != GGML_TYPE_F32 || (!ids && !ggml_is_contiguous(src1))) {
             return false;
         }
     }

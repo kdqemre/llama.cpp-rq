@@ -136,6 +136,16 @@ struct ggml_cuda_mmq_config {
 
 #undef CASE
 
+// RQFP4 MMA yolunda GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1 (76 int/satır) kullanır (NVFP4 84 int/satır yerine CTA başına 4 KiB tasarruf);
+// DP4A yolunda mmq_get_dp4a_tile_x_sizes(GGML_TYPE_NVFP4) bozulmaması için config.type korunur.
+static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_fix_rqfp4_sram(
+        const ggml_type orig_type, ggml_cuda_mmq_config cfg, const bool is_mma) {
+    if (orig_type == GGML_TYPE_RQFP4 && cfg.type != GGML_TYPE_COUNT && is_mma) {
+        cfg.sram_layout = GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1;
+    }
+    return cfg;
+}
+
 static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const ggml_type type_, const int J, const bool fallback, const int cc, const ggml_prec prec_src1) {
     const ggml_type type = type_ == GGML_TYPE_RQ4 || type_ == GGML_TYPE_RQ3 || type_ == GGML_TYPE_RQ2 ? GGML_TYPE_Q4_K :
                            type_ == GGML_TYPE_RQFP4 ? GGML_TYPE_NVFP4 :
@@ -146,19 +156,24 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
             return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
         }
         if (GGML_CUDA_CC_IS_CDNA(cc)) {
-            return ggml_cuda_mmq_get_config_cdna(type, J, fallback);
+#if !defined(GGML_HIP_NO_MMQ_MFMA)
+            constexpr bool cdna_mma = true;
+#else
+            constexpr bool cdna_mma = false;
+#endif
+            return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_cdna(type, J, fallback), cdna_mma);
         }
         if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-            return ggml_cuda_mmq_get_config_rdna4(type, J, fallback);
+            return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna4(type, J, fallback), true);
         }
         if (GGML_CUDA_CC_IS_RDNA4_M(cc)) {
-            return ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback);
+            return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback), true);
         }
         if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
-            return ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback);
+            return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback), true);
         }
         if (GGML_CUDA_CC_IS_RDNA3(cc)) {  // covers RDNA 3.0
-            return ggml_cuda_mmq_get_config_rdna3(type, J, fallback);
+            return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna3(type, J, fallback), true);
         }
         return ggml_cuda_mmq_get_config_rdna2(type, J, fallback);
     }
@@ -166,12 +181,13 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
     if (blackwell_mma_available(cc)) {
         // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
         if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
-            return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+            return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_ampere(type, J, fallback), true);
         }
-        return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
+        return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_blackwell(type, J, fallback), true);
     }
     if (ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) {
-        return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+        const bool is_turing_mma = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
+        return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_ampere(type, J, fallback), is_turing_mma);
     }
     if (ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A) {
         return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
@@ -183,38 +199,43 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
     const ggml_type type = type_ == GGML_TYPE_RQ4 || type_ == GGML_TYPE_RQ3 || type_ == GGML_TYPE_RQ2 ? GGML_TYPE_Q4_K :
                            type_ == GGML_TYPE_RQFP4 ? GGML_TYPE_NVFP4 :
                            type_ == GGML_TYPE_RQ3P16 ? GGML_TYPE_Q2_K : type_;
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
+    constexpr bool is_mma = true;
+#else
+    constexpr bool is_mma = false;
+#endif
 #ifdef GGML_USE_HIP
 #ifdef GCN
-    return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_gcn(type, J, fallback), is_mma);
 #elif defined(CDNA)
-    return ggml_cuda_mmq_get_config_cdna(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_cdna(type, J, fallback), is_mma);
 #elif defined(RDNA4)
-    return ggml_cuda_mmq_get_config_rdna4(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna4(type, J, fallback), is_mma);
 #elif defined(RDNA4_M)
-    return ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback), is_mma);
 #elif defined(RDNA3_5)
-    return ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna3_5(type, J, fallback), is_mma);
 #elif defined(RDNA3)
-    return ggml_cuda_mmq_get_config_rdna3(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna3(type, J, fallback), is_mma);
 #else
-    return ggml_cuda_mmq_get_config_rdna2(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_rdna2(type, J, fallback), is_mma);
 #endif // CDNA
 #else
 #ifdef BLACKWELL_MMA_AVAILABLE
     // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
     if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
-        return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+        return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_ampere(type, J, fallback), is_mma);
     }
-    return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_blackwell(type, J, fallback), is_mma);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+    return ggml_cuda_mmq_fix_rqfp4_sram(type_, ggml_cuda_mmq_get_config_ampere(type, J, fallback), is_mma);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
     return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
 #else
     return ggml_cuda_mmq_get_config_pascal_older(type, J, fallback);
 #endif // BLACKWELL_MMA_AVAILABLE
 #endif // GGML_USE_HIP
-    GGML_UNUSED_VARS(type, J, fallback, prec_src1);
+    GGML_UNUSED_VARS(type, J, fallback, prec_src1, is_mma);
 }
 
 static __host__ int ggml_cuda_mmq_get_type(const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1) {
@@ -362,10 +383,13 @@ struct mmq_args {
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
-    const size_t nbs_ids = config.J*sizeof(int);
-    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
-    const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_ids   = config.J * sizeof(int);
+    const size_t nbs_x     = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
+    const size_t nbs_y     = config.J * (sizeof(block_q8_1_mmq));
+    const size_t nbs_y_pad = GGML_PAD(nbs_y, config.nthreads * sizeof(int));
+    // Ampere+ MMA yolunda çift tamponlu tile_y[2]: Half-1 cp.async yüklemesi vec_dot(0) ile örtüşür (3 bariyer).
+    const bool double_y = cp_async_available(cc) && config.use_mma_data_layout(cc);
+    return nbs_ids + nbs_x + (double_y ? 2 * nbs_y_pad : nbs_y_pad);
 }
 
 template <ggml_type type, ggml_prec prec_src1>

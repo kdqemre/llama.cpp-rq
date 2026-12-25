@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 
 #include "convert.cuh"
+#include "cp-async.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"
 
@@ -546,8 +547,15 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
-    int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    constexpr int tile_y_stride = GGML_PAD(J * MMQ_TILE_Y_K, nwarps * warp_size);
+#ifdef CP_ASYNC_AVAILABLE
+    constexpr bool double_y = ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma_data_layout();
+#else
+    constexpr bool double_y = false;
+#endif // CP_ASYNC_AVAILABLE
+    int * tile_y  = data_mul_mat_q + J;
+    int * tile_y1 = double_y ? (tile_y + tile_y_stride) : tile_y;
+    int * tile_x  = tile_y + (double_y ? 2 * tile_y_stride : tile_y_stride);
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -564,40 +572,109 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    constexpr int n_int4 = (J * MMQ_TILE_Y_K) / 4;
+    static_assert((J * MMQ_TILE_Y_K) % 4 == 0, "tile_y int4 hizalama");
+    static_assert(sizeof(block_q8_1_mmq) % 16 == 0, "block_q8_1_mmq 16B hizalama");
+    const int tid = threadIdx.y * warp_size + threadIdx.x;
+#ifdef CP_ASYNC_AVAILABLE
+    const unsigned int tile_y_sptr  = ggml_cuda_cvta_generic_to_shared(tile_y);
+    const unsigned int tile_y1_sptr = ggml_cuda_cvta_generic_to_shared(tile_y1);
+#endif // CP_ASYNC_AVAILABLE
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-        {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+        const int * by0_0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+        const int * by0_1 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#ifdef CP_ASYNC_AVAILABLE
+        if constexpr (double_y) {
+            // Faz 2 (çift tamponlu tile_y[2]): Half-0 load_tiles ile, Half-1 vec_dot(0) ile örtüşür (3 bariyer).
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+            for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+                const int l = l0 + tid;
+                if (l0 + nwarps * warp_size <= n_int4 || l < n_int4) {
+                    cp_async_cg_16<0>(tile_y_sptr + (unsigned int) (l * 16), by0_0 + l * 4);
+                }
+            }
+            cp_async_commit_group();
 
-                tile_y[l] = by0[l];
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+
+#pragma unroll
+            for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+                const int l = l0 + tid;
+                if (l0 + nwarps * warp_size <= n_int4 || l < n_int4) {
+                    cp_async_cg_16<0>(tile_y1_sptr + (unsigned int) (l * 16), by0_1 + l * 4);
+                }
+            }
+            cp_async_commit_group();
+
+            cp_async_wait_group<1>();
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, 0);
+
+            cp_async_wait_all();
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y1, sum, MMQ_TILE_NE_K);
+
+            __syncthreads();
+        } else {
+            // Faz 1B (tek tamponlu cp.async): DP4A yedek yolu.
+#pragma unroll
+            for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+                const int l = l0 + tid;
+                if (l0 + nwarps * warp_size <= n_int4 || l < n_int4) {
+                    cp_async_cg_16<0>(tile_y_sptr + (unsigned int) (l * 16), by0_0 + l * 4);
+                }
+            }
+            cp_async_commit_group();
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            cp_async_wait_all();
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, 0);
+            __syncthreads();
+
+#pragma unroll
+            for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+                const int l = l0 + tid;
+                if (l0 + nwarps * warp_size <= n_int4 || l < n_int4) {
+                    cp_async_cg_16<0>(tile_y_sptr + (unsigned int) (l * 16), by0_1 + l * 4);
+                }
+            }
+            cp_async_commit_group();
+            cp_async_wait_all();
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+            __syncthreads();
+        }
+#else
+        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+#pragma unroll
+        for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+            const int l = l0 + tid;
+            if (l0 + nwarps * warp_size <= n_int4 || l < n_int4) {
+                reinterpret_cast<int4 *>(tile_y)[l] = reinterpret_cast<const int4 *>(by0_0)[l];
             }
         }
-
         __syncthreads();
 
         vec_dot(tile_x, tile_y, sum, 0);
-
         __syncthreads();
 
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
+        for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+            const int l = l0 + tid;
+            if (l0 + nwarps * warp_size <= n_int4 || l < n_int4) {
+                reinterpret_cast<int4 *>(tile_y)[l] = reinterpret_cast<const int4 *>(by0_1)[l];
             }
         }
-
         __syncthreads();
 
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-
         __syncthreads();
+#endif // CP_ASYNC_AVAILABLE
     }
 
     if (fixup) {

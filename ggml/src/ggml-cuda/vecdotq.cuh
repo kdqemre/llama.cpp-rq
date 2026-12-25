@@ -30,11 +30,15 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
 }
 
-// Natural-order 4-bit expansion: byte i of the result = the nibble i of q4
-// (level of the value i). Returns int2 (8 bytes for the 8 nibbles) so the dp4a
-// pairs level(j) with q8(j). get_int_from_table_16's evens/odds layout would
-// scramble the pairing for the RQFP4 uniform-level dot (verified numerically).
+// Doğal sıralı 4-bit nibble açılımı: sonuç baytı i = q4 nibble'ı i (değer i seviyesi).
+// CUDA'da 5 komutluk __byte_perm yolu (~24 skaler kaydırma/maske yerine); diğer mimarilerde taşınabilir yedek.
 static __device__ __forceinline__ int2 rqfp4_expand_nibbles(int q4) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t ev = ((uint32_t) q4     ) & 0x0F0F0F0Fu; // [n6, n4, n2, n0]
+    const uint32_t od = ((uint32_t) q4 >> 4) & 0x0F0F0F0Fu; // [n7, n5, n3, n1]
+    return make_int2((int) __byte_perm(ev, od, 0x5140),     // [n3, n2, n1, n0]
+                     (int) __byte_perm(ev, od, 0x7362));    // [n7, n6, n5, n4]
+#else
     int2 r = make_int2(0, 0);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -42,6 +46,34 @@ static __device__ __forceinline__ int2 rqfp4_expand_nibbles(int q4) {
         r.y |= ((q4 >> (4*(i+4))) & 0xF) << (8*i);
     }
     return r;
+#endif
+}
+
+// 1 baytlık (4×2-bit) RQ2/RQ3 alt bitlerini taşmasız IMAD/LOP3 ile 4 adet int8 şeridine açar.
+// 0x0F*0x41 = 0x03CF (bit 0..9) ve 0xF0*0x00041000 = 0x03CF0000 (bit 16..25): sıfır örtüşme, sıfır elde.
+static __device__ __forceinline__ uint32_t rq2_unpack4_u32(uint32_t q) {
+    return (((q & 0x0Fu) * 0x00000041u) + ((q & 0xF0u) * 0x00041000u)) & 0x03030303u;
+}
+
+// 1 baytlık 2-bit alt bitler + 4 yüksek bit (h4) -> 4 adet 3-bit seviye (0..7) int8 şeridinde.
+// h4*0x00810204 bit aralıkları {2..5, 9..12, 16..19, 23..26}: sıfır örtüşme, tek IMAD + LOP3.
+static __device__ __forceinline__ int rq3_unpack4_i32(uint32_t q, uint32_t h4) {
+    return (int) (rq2_unpack4_u32(q) | (((h4 & 0x0Fu) * 0x00810204u) & 0x04040404u));
+}
+
+// 16B hizalı block_rq{4,3,2} başlığından (dm + scales[12]) dalsız (sc, m) çekimi.
+static __device__ __forceinline__ void rq_unpack_scale_min_hdr(const int4 & hdr, int isub, uint32_t & sc, uint32_t & m) {
+    const int sh = (isub & 3) << 3;
+    const uint32_t b0 = ((uint32_t) hdr.y >> sh) & 0xFFu;
+    const uint32_t b1 = ((uint32_t) hdr.z >> sh) & 0xFFu;
+    const uint32_t b2 = ((uint32_t) hdr.w >> sh) & 0xFFu;
+    if (isub < 4) {
+        sc = b0 & 63u;
+        m  = b1 & 63u;
+    } else {
+        sc = (b2 & 0x0Fu) | ((b0 >> 2) & 0x30u);
+        m  = (b2 >> 4)    | ((b1 >> 2) & 0x30u);
+    }
 }
 
 // q4 contains 8 indices with 4 bit each.
@@ -361,42 +393,35 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const int32_t & iqs) {
 
     if constexpr (RQFP4) {
-        // RQFP4: uniform levels (nibble = level 0..15), per-32 {d,min} (FP16);
-        // reconstruction d*L - min; the -min term uses the q8_1 activation sum.
-        // Each call covers one 32-group (int32s {iqs..iqs+3}).
-        // NOTE: levels must be expanded in NATURAL byte order (level of value j at
-        // byte j) so the dp4a pairs level(j) with q8(j). get_int_from_table_16
-        // returns evens/odds interleaved for the q4_K-style signed tables, which
-        // scrambles the pairing here (verified numerically: wrong dot).
+        // RQFP4: 8B hizalı 40B blok (qs ofseti 8 -> int2/LDG.64 güvenli; LDG.128 güvensiz).
+        // Her iki 16-elemanlı yarı aynı q8_1 bloğunu ve aynı (d, dmin) ölçeğini paylaşır:
+        // 8 dp4a tek sumi'de toplanır, tek ölçek yüklemesi ve tek FP dönüşümü yapılır.
         const block_rqfp4 * bq = (const block_rqfp4 *) vbq + kbx;
-        const int g2 = (iqs >> 2) & 1;   // 32-group within the 64-block
-        const int bo = (iqs >> 3);       // extra 64-blocks (iqs = 8 or 12)
-        float sum = 0.0f;
-#pragma unroll
-        for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
-            const int32_t iqs0 = iqs + 2*i;
-            const int32_t iqs1 = iqs0 + 1;
-            const int2 w0 = rqfp4_expand_nibbles(get_int_b4(bq[bo].qs, iqs0 - 8*bo));
-            const int2 w1 = rqfp4_expand_nibbles(get_int_b4(bq[bo].qs, iqs1 - 8*bo));
-            const int32_t is = iqs0 >> 1;
-            const block_q8_1 * bq8 = bq8_1 + (is >> 1);
-            const int32_t i8 = ((is & 1) << 2);
+        const int g2 = (iqs >> 2) & 1;   // 64-blok içindeki 32-grup
+        const int bo = (iqs >> 3);       // ek 64-blok ofseti (iqs = 8 veya 12)
+        const block_q8_1 * bq8 = bq8_1 + (iqs >> 2);
+        const int2 * qs_p = reinterpret_cast<const int2 *>(bq[bo].qs) + ((iqs - 8*bo) >> 1);
+        const int2 q01 = qs_p[0];
+        const int2 q23 = qs_p[1];
 
-            int sumi = ggml_cuda_dp4a(w0.x, get_int_b4(bq8->qs, i8 + 0), 0);
-            sumi = ggml_cuda_dp4a(w0.y, get_int_b4(bq8->qs, i8 + 1), sumi);
-            sumi = ggml_cuda_dp4a(w1.x, get_int_b4(bq8->qs, i8 + 2), sumi);
-            sumi = ggml_cuda_dp4a(w1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
+        const int2 w0 = rqfp4_expand_nibbles(q01.x);
+        const int2 w1 = rqfp4_expand_nibbles(q01.y);
+        const int2 w2 = rqfp4_expand_nibbles(q23.x);
+        const int2 w3 = rqfp4_expand_nibbles(q23.y);
 
-            // min term: ds.y carries the ROTATED block sum (integer, written by the
-            // prep kernel); the two 16-value halves of this loop share the same
-            // q8_1 block (is>>1 == iqs>>2 for both i), so the half==i==0 applies
-            // the full min term and the second adds none (no double count).
-            // Replaces the old 4-dp4a dot2 chain (v50.19).
-            const float d = __half2float(*reinterpret_cast<const __half *>(&bq[bo].d[g2])) * __low2float(bq8->ds);
-            const float m = __half2float(*reinterpret_cast<const __half *>(&bq[bo].dmin[g2]));
-            sum += d * float(sumi) - (i == 0 ? m * __low2float(bq8->ds) * __high2float(bq8->ds) : 0.0f);
-        }
-        return sum;
+        int sumi = ggml_cuda_dp4a(w0.x, get_int_b4(bq8->qs, 0), 0);
+        sumi = ggml_cuda_dp4a(w0.y, get_int_b4(bq8->qs, 1), sumi);
+        sumi = ggml_cuda_dp4a(w1.x, get_int_b4(bq8->qs, 2), sumi);
+        sumi = ggml_cuda_dp4a(w1.y, get_int_b4(bq8->qs, 3), sumi);
+        sumi = ggml_cuda_dp4a(w2.x, get_int_b4(bq8->qs, 4), sumi);
+        sumi = ggml_cuda_dp4a(w2.y, get_int_b4(bq8->qs, 5), sumi);
+        sumi = ggml_cuda_dp4a(w3.x, get_int_b4(bq8->qs, 6), sumi);
+        sumi = ggml_cuda_dp4a(w3.y, get_int_b4(bq8->qs, 7), sumi);
+
+        const float  d_w    = __half2float(*reinterpret_cast<const __half *>(&bq[bo].d[g2]));
+        const float  m_w    = __half2float(*reinterpret_cast<const __half *>(&bq[bo].dmin[g2]));
+        const float2 ds_act = __half22float2(bq8->ds);
+        return ds_act.x * (d_w * (float) sumi - m_w * ds_act.y);
     }
 
     // NVFP4: E2M1 table (kvalues_mxfp4) + UE4M3 scales.
@@ -658,21 +683,13 @@ static __device__ __forceinline__ float vec_dot_rq3p16_q8_1_rot(
     // (qs is at offset 60 of the 124 byte block, hmask at 28).
     const uint32_t qw = *(const uint32_t *) (bq->qs    + gi_base/4);
     const uint32_t hw = *(const uint16_t *) (bq->hmask + gi_base/8);
-    const uint32_t q0 = qw & 0xFF, q1 = (qw >> 8) & 0xFF, q2 = (qw >> 16) & 0xFF, q3 = qw >> 24;
-    const uint32_t h01 = hw & 0xFF;             // high bits, elements gi_base+0..7
-    const uint32_t h23 = hw >> 8;               // high bits, elements gi_base+8..15
 
-#define RQ3_LVL(qk, j, hb, bit) ((((qk) >> (2*(j))) & 3u) | ((((hb) >> (bit)) & 1u) << 2))
-    // wk byte-lane j = level for element gi_base + 4k + j.
-    const int w0 = (int)(RQ3_LVL(q0,0,h01,0)       | (RQ3_LVL(q0,1,h01,1) << 8)  | (RQ3_LVL(q0,2,h01,2) << 16) | (RQ3_LVL(q0,3,h01,3) << 24));
-    const int w1 = (int)(RQ3_LVL(q1,0,h01,4)       | (RQ3_LVL(q1,1,h01,5) << 8)  | (RQ3_LVL(q1,2,h01,6) << 16) | (RQ3_LVL(q1,3,h01,7) << 24));
-    const int w2 = (int)(RQ3_LVL(q2,0,h23,0)       | (RQ3_LVL(q2,1,h23,1) << 8)  | (RQ3_LVL(q2,2,h23,2) << 16) | (RQ3_LVL(q2,3,h23,3) << 24));
-    const int w3 = (int)(RQ3_LVL(q3,0,h23,4)       | (RQ3_LVL(q3,1,h23,5) << 8)  | (RQ3_LVL(q3,2,h23,6) << 16) | (RQ3_LVL(q3,3,h23,7) << 24));
-#undef RQ3_LVL
+    // IMAD/LOP3 3-bit açılımı: ~76 skaler kaydırma yerine ~28 komut.
+    const int w0 = rq3_unpack4_i32(qw >>  0, hw >>  0);
+    const int w1 = rq3_unpack4_i32(qw >>  8, hw >>  4);
+    const int w2 = rq3_unpack4_i32(qw >> 16, hw >>  8);
+    const int w3 = rq3_unpack4_i32(qw >> 24, hw >> 12);
 
-    // dot1 = <L, rotated_q8> (scale term); the min term comes from ds.y (the
-    // rotated block sum written by the prep kernel), applied only by the
-    // half==0 thread of each sub-block (the warp reduce totals it once).
     int dot1 = ggml_cuda_dp4a(w0, aq[0], 0);
     dot1     = ggml_cuda_dp4a(w1, aq[1], dot1);
     dot1     = ggml_cuda_dp4a(w2, aq[2], dot1);
@@ -680,13 +697,12 @@ static __device__ __forceinline__ float vec_dot_rq3p16_q8_1_rot(
 
     uint8_t sc, m; rq3p16_dscale_min(bq, t, sc, m);
 
-    // min term from ds.y (the prep-written rotated block sum), carried only by
-    // the half==0 thread; the warp reduce totals it once per sub-block. (v50.19)
+    // RQ3P16 her 16 elemanlık yarının kendi min değerini taşır; dot2 16-elemanlı yarı toplamı için zorunludur.
     int dot2 = ggml_cuda_dp4a(0x01010101, aq[0], 0);
     dot2     = ggml_cuda_dp4a(0x01010101, aq[1], dot2);
     dot2     = ggml_cuda_dp4a(0x01010101, aq[2], dot2);
     dot2     = ggml_cuda_dp4a(0x01010101, aq[3], dot2);
-    return d * d_act * sc * (float) dot1 - dmin * d_act * m * (float) dot2;
+    return d_act * ((d * (float) sc) * (float) dot1 - (dmin * (float) m) * (float) dot2);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
@@ -1364,174 +1380,109 @@ static __device__ __forceinline__ float vec_dot_rq4_q8_1_rot(
 
     const block_rq4 * bq = (const block_rq4 *) vbq + kbx;
 
-    const float d    = __low2float(bq->dm);
-    const float dmin = __high2float(bq->dm);
+    // Seçenek A (ablasyon kazananı): 16B hizalı başlık + 16B hizalı qs tek LDG.128 ile okunur;
+    // tek ds_act + dalsız nibble kaydırma ile düşük register baskısı ve ncols_dst LICM korunur.
+    const int4 hdr = *reinterpret_cast<const int4 *>(bq);
+    const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
 
-    // VDR_RQ4_Q8_1_MMVQ == 2, qi == QI4_K == 32 -> qi/vdr = 16 threads/superblock.
-    // iqs = 2*(tid%16) -> t = iqs/2 in 0..15 selects one 16-elem half of a sub-block:
-    //   is   = t>>1  -> sub-block 0..7 (32 elems, 8 int32 packs each)
-    //   half = t&1   -> which 4-int32 half of the sub-block (bytes half*16..half*16+15)
-    // sp = is>>1; is even -> low nibble of qs[sp*32..], is odd -> high nibble.
     const int t    = iqs / 2;
     const int is   = t >> 1;
     const int half = t & 1;
     const int sp   = is >> 1;
 
-    // Activation first (overlap its latency with the weight nibble unpack below):
-    // bq8_1[is].qs[half*16 ..] = 4 int32 (16 rotated int8) for this half-sub-block.
     const int * aq = (const int *)(bq8_1[is].qs + half * 16);
-    const float d_act = __low2float(bq8_1[is].ds);
+    const float2 ds_act = __half22float2(bq8_1[is].ds);
 
-    // Weight: 4 int32 from qs[sp*32 + half*16 ..], nibble-extracted by sub-block parity.
-    const int * qp_i = (const int *)(bq->qs + sp * 32 + half * 16);
-    int w0, w1, w2, w3;
-    if (is & 1) {
-        // high nibble of each byte -> (x>>4)&0x0F0F0F0F (per-byte, no cross-byte bleed)
-        w0 = (qp_i[0] >> 4) & 0x0F0F0F0F;
-        w1 = (qp_i[1] >> 4) & 0x0F0F0F0F;
-        w2 = (qp_i[2] >> 4) & 0x0F0F0F0F;
-        w3 = (qp_i[3] >> 4) & 0x0F0F0F0F;
-    } else {
-        // low nibble
-        w0 = qp_i[0] & 0x0F0F0F0F;
-        w1 = qp_i[1] & 0x0F0F0F0F;
-        w2 = qp_i[2] & 0x0F0F0F0F;
-        w3 = qp_i[3] & 0x0F0F0F0F;
-    }
+    const int4 qw = *reinterpret_cast<const int4 *>(bq->qs + sp * 32 + half * 16);
+    const int sh = (is & 1) << 2;
+    const int w0 = (qw.x >> sh) & 0x0F0F0F0F;
+    const int w1 = (qw.y >> sh) & 0x0F0F0F0F;
+    const int w2 = (qw.z >> sh) & 0x0F0F0F0F;
+    const int w3 = (qw.w >> sh) & 0x0F0F0F0F;
 
-    // dot1 = <L, rotated_q8> (scale term); the min term comes from ds.y (the
-    // rotated block sum written by the prep kernel), applied only by the
-    // half==0 thread of each sub-block (the warp reduce totals it once).
     int dot1 = ggml_cuda_dp4a(w0, aq[0], 0);
     dot1     = ggml_cuda_dp4a(w1, aq[1], dot1);
     dot1     = ggml_cuda_dp4a(w2, aq[2], dot1);
     dot1     = ggml_cuda_dp4a(w3, aq[3], dot1);
 
-    uint8_t sc, m;
-    get_scale_min_k4_rq4(is, bq->scales, sc, m);
+    uint32_t sc, m;
+    rq_unpack_scale_min_hdr(hdr, is, sc, m);
 
-    // PARTIAL per-thread contribution (this half-sub-block); warp_reduce_sum combines the
-    // 2 half partners per sub-block (and accumulates across superblocks) -> reconstructs
-    // d*sumf_d - dmin*sumf_m for the row. The min term (dmin*d_act*m*sum(a_rot)) is
-    // carried only by the half==0 thread from ds.y (the prep-written rotated block
-    // sum); the warp reduce totals it exactly once per sub-block. (v50.19: replaces
-    // the old per-thread dot2 dp4a chain.)
-    return d * d_act * sc * (float) dot1 - (half == 0 ? dmin * d_act * m * __high2float(bq8_1[is].ds) : 0.0f);
+    return ds_act.x * ((dm.x * (float) sc) * (float) dot1 - (half == 0 ? (dm.y * (float) m) * ds_act.y : 0.0f));
 }
 
 #define VDR_RQ3_Q8_1_MMVQ 2
 #define VDR_RQ3_Q8_1_MMQ  8
 
-// Plain (no weight-side WHT) RQ3 vec_dot for the GENERIC MMVQ path (ncols 2-8).
-// The activation arrives forward-WHT-rotated (ggml_cuda_rq3_prep_act). By WHT
-// orthogonality <WHT^-1(d*sc*L - dmin*m), a> = d*sc*<L,a_rot> - dmin*m*sum(a_rot),
-// so the per-block inverse WHT collapses to a plain dp4a dot against the rotated
-// q8. Cooperative VDR=2 form (same geometry as RQ4): qi=QI4_K=32 -> qi/vdr=16
-// threads/superblock; iqs=2*(tid%16), t=iqs/2 in 0..15.
-//
-// Flat 3-bit packing: thread t handles global elements gi_base..gi_base+15
-// (gi_base=16*t). bits 0-1 in qs[gi/4] (shift 2*(gi%4)), bit 2 in hmask[gi/8]
-// (shift gi%8). Each int32 wk holds 4 consecutive levels as int8 lanes.
 static __device__ __forceinline__ float vec_dot_rq3_q8_1_rot(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_rq3 * bq = (const block_rq3 *) vbq + kbx;
 
-    const float d    = __low2float(bq->dm);
-    const float dmin = __high2float(bq->dm);
+    // 16B hizalı başlık + 4B hizalı qs + 2B hizalı hmask; IMAD/LOP3 3-bit açılımı.
+    const int4 hdr = *reinterpret_cast<const int4 *>(bq);
+    const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
 
     const int t    = iqs / 2;       // 0..15
-    const int isub = t >> 1;        // sub-block 0..7 (== q8_1 block index)
-    const int half = t & 1;         // which 16-elem half of the sub-block
+    const int isub = t >> 1;        // sub-block 0..7
+    const int half = t & 1;         // 16-elemanlı yarı
 
-    // Activation: bq8_1[isub].qs[half*16..] = 4 int32 (16 rotated int8).
     const int * aq = (const int *)(bq8_1[isub].qs + half * 16);
-    const float d_act = __low2float(bq8_1[isub].ds);
+    const float2 ds_act = __half22float2(bq8_1[isub].ds);
 
-    // Weight flat 3-bit levels for the 16 elements of this chunk.
-    const int gi_base = 16 * t;
-    const uint8_t * qs_l = bq->qs    + gi_base/4;   // 4 bytes (16 two-bit lows)
-    const uint8_t * hm_l = bq->hmask + gi_base/8;   // 2 bytes (16 high bits)
-    const uint32_t q0 = qs_l[0], q1 = qs_l[1], q2 = qs_l[2], q3 = qs_l[3];
-    const uint32_t h01 = hm_l[0];   // high bits, elements gi_base+0..7
-    const uint32_t h23 = hm_l[1];   // high bits, elements gi_base+8..15
+    const uint32_t qw = *reinterpret_cast<const uint32_t *>(bq->qs    + 4 * t);
+    const uint32_t hw = *reinterpret_cast<const uint16_t *>(bq->hmask + 2 * t);
 
-#define RQ3_LVL(qk, j, hb, bit) ((((qk) >> (2*(j))) & 3u) | ((((hb) >> (bit)) & 1u) << 2))
-    // wk byte-lane j = level for element gi_base + 4k + j.
-    const int w0 = (int)(RQ3_LVL(q0,0,h01,0)       | (RQ3_LVL(q0,1,h01,1) << 8)  | (RQ3_LVL(q0,2,h01,2) << 16) | (RQ3_LVL(q0,3,h01,3) << 24));
-    const int w1 = (int)(RQ3_LVL(q1,0,h01,4)       | (RQ3_LVL(q1,1,h01,5) << 8)  | (RQ3_LVL(q1,2,h01,6) << 16) | (RQ3_LVL(q1,3,h01,7) << 24));
-    const int w2 = (int)(RQ3_LVL(q2,0,h23,0)       | (RQ3_LVL(q2,1,h23,1) << 8)  | (RQ3_LVL(q2,2,h23,2) << 16) | (RQ3_LVL(q2,3,h23,3) << 24));
-    const int w3 = (int)(RQ3_LVL(q3,0,h23,4)       | (RQ3_LVL(q3,1,h23,5) << 8)  | (RQ3_LVL(q3,2,h23,6) << 16) | (RQ3_LVL(q3,3,h23,7) << 24));
-#undef RQ3_LVL
+    const int w0 = rq3_unpack4_i32(qw >>  0, hw >>  0);
+    const int w1 = rq3_unpack4_i32(qw >>  8, hw >>  4);
+    const int w2 = rq3_unpack4_i32(qw >> 16, hw >>  8);
+    const int w3 = rq3_unpack4_i32(qw >> 24, hw >> 12);
 
-    // dot1 = <L, rotated_q8> (scale term); the min term comes from ds.y (the
-    // rotated block sum written by the prep kernel), applied only by the
-    // half==0 thread of each sub-block (the warp reduce totals it once).
     int dot1 = ggml_cuda_dp4a(w0, aq[0], 0);
     dot1     = ggml_cuda_dp4a(w1, aq[1], dot1);
     dot1     = ggml_cuda_dp4a(w2, aq[2], dot1);
     dot1     = ggml_cuda_dp4a(w3, aq[3], dot1);
 
-    uint8_t sc, m;
-    get_scale_min_k4_rq4(isub, bq->scales, sc, m);
+    uint32_t sc, m;
+    rq_unpack_scale_min_hdr(hdr, isub, sc, m);
 
-    // min term from ds.y (the prep-written rotated block sum), carried only by
-    // the half==0 thread; the warp reduce totals it once per sub-block. (v50.19)
-    return d * d_act * sc * (float) dot1 - (half == 0 ? dmin * d_act * m * __high2float(bq8_1[isub].ds) : 0.0f);
+    return ds_act.x * ((dm.x * (float) sc) * (float) dot1 - (half == 0 ? (dm.y * (float) m) * ds_act.y : 0.0f));
 }
 #define VDR_RQ2_Q8_1_MMVQ 2
 #define VDR_RQ2_Q8_1_MMQ  8
 
-// Plain (no weight-side WHT) RQ2 vec_dot for the GENERIC MMVQ path (ncols 2-8).
-// The activation arrives forward-WHT-rotated (ggml_cuda_rq2_prep_act). By WHT
-// orthogonality the per-block inverse WHT collapses to a plain dp4a dot against
-// the rotated q8. Cooperative VDR=2 form (same geometry as RQ3/RQ4): qi=QI4_K=32
-// -> qi/vdr=16 threads/superblock; iqs=2*(tid%16), t=iqs/2 in 0..15.
-//
-// Flat 2-bit packing (NO hmask): thread t handles global elements gi_base..gi_base+15
-// (gi_base=16*t). bits 0-1 in qs[gi/4] (shift 2*(gi%4)). Each int32 wk holds 4
-// consecutive levels as int8 lanes.
 static __device__ __forceinline__ float vec_dot_rq2_q8_1_rot(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_rq2 * bq = (const block_rq2 *) vbq + kbx;
 
-    const float d    = __low2float(bq->dm);
-    const float dmin = __high2float(bq->dm);
+    // 16B hizalı başlık + 4B hizalı qs; IMAD/LOP3 2-bit açılımı.
+    const int4 hdr = *reinterpret_cast<const int4 *>(bq);
+    const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
 
     const int t    = iqs / 2;       // 0..15
-    const int isub = t >> 1;        // sub-block 0..7 (== q8_1 block index)
-    const int half = t & 1;         // which 16-elem half of the sub-block
+    const int isub = t >> 1;        // sub-block 0..7
+    const int half = t & 1;         // 16-elemanlı yarı
 
     const int * aq = (const int *)(bq8_1[isub].qs + half * 16);
-    const float d_act = __low2float(bq8_1[isub].ds);
+    const float2 ds_act = __half22float2(bq8_1[isub].ds);
 
-    // Weight flat 2-bit levels for the 16 elements of this chunk (no hmask).
-    const int gi_base = 16 * t;
-    const uint8_t * qs_l = bq->qs + gi_base/4;   // 4 bytes (16 two-bit levels)
-    const uint32_t q0 = qs_l[0], q1 = qs_l[1], q2 = qs_l[2], q3 = qs_l[3];
+    const uint32_t qw = *reinterpret_cast<const uint32_t *>(bq->qs + 4 * t);
 
-#define RQ2_LVL(qk, j) (((qk) >> (2*(j))) & 3u)
-    const int w0 = (int)(RQ2_LVL(q0,0)       | (RQ2_LVL(q0,1) << 8)  | (RQ2_LVL(q0,2) << 16) | (RQ2_LVL(q0,3) << 24));
-    const int w1 = (int)(RQ2_LVL(q1,0)       | (RQ2_LVL(q1,1) << 8)  | (RQ2_LVL(q1,2) << 16) | (RQ2_LVL(q1,3) << 24));
-    const int w2 = (int)(RQ2_LVL(q2,0)       | (RQ2_LVL(q2,1) << 8)  | (RQ2_LVL(q2,2) << 16) | (RQ2_LVL(q2,3) << 24));
-    const int w3 = (int)(RQ2_LVL(q3,0)       | (RQ2_LVL(q3,1) << 8)  | (RQ2_LVL(q3,2) << 16) | (RQ2_LVL(q3,3) << 24));
-#undef RQ2_LVL
+    const int w0 = (int) rq2_unpack4_u32(qw >>  0);
+    const int w1 = (int) rq2_unpack4_u32(qw >>  8);
+    const int w2 = (int) rq2_unpack4_u32(qw >> 16);
+    const int w3 = (int) rq2_unpack4_u32(qw >> 24);
 
-    // dot1 = <L, rotated_q8> (scale term); the min term comes from ds.y (the
-    // rotated block sum written by the prep kernel), applied only by the
-    // half==0 thread of each sub-block (the warp reduce totals it once).
     int dot1 = ggml_cuda_dp4a(w0, aq[0], 0);
     dot1     = ggml_cuda_dp4a(w1, aq[1], dot1);
     dot1     = ggml_cuda_dp4a(w2, aq[2], dot1);
     dot1     = ggml_cuda_dp4a(w3, aq[3], dot1);
 
-    uint8_t sc, m;
-    get_scale_min_k4_rq4(isub, bq->scales, sc, m);
+    uint32_t sc, m;
+    rq_unpack_scale_min_hdr(hdr, isub, sc, m);
 
-    // min term from ds.y (the prep-written rotated block sum), carried only by
-    // the half==0 thread; the warp reduce totals it once per sub-block. (v50.19)
-    return d * d_act * sc * (float) dot1 - (half == 0 ? dmin * d_act * m * __high2float(bq8_1[isub].ds) : 0.0f);
+    return ds_act.x * ((dm.x * (float) sc) * (float) dot1 - (half == 0 ? (dm.y * (float) m) * ds_act.y : 0.0f));
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
