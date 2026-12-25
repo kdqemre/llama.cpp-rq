@@ -2,6 +2,27 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.6.2] - 2026-12-25
+
+### Fixed
+
+- **Hybrid `RQ8` / `MXFP8` CUDA Graph use-after-free (`ggml-cuda.cu`):** Rejected `GGML_BACKEND_BUFFER_USAGE_COMPUTE` tensors in `ggml_cuda_mxfp8_f16_eligible`, preventing temporary `op_offload` compute copies from entering the FP16 shadow cache and crashing on `cuGraphLaunch` replay (`compute-sanitizer --tool memcheck`: 0 errors; `Qwen3.5-0.8B RQ8` hybrid `-ngl 12` fixed).
+
+### Changed
+
+- **Generalized CUDA activation prep & caches across all 7 native RQ types (Step 4):**
+  - Unified `rq_prep_act_kernel<NEED_SUM>` with uniform `uint32_t sign_mask` XOR, `inv_sqrt32` folded into block scale `d`, single `127/amax` reciprocal, and SM80+ `__reduce_{max,add}_sync`; delegated `rq{4,3,2}-prep.cu` to the shared kernel and skipped redundant `cudaMemcpyToSymbol` when signs match compiled golden masks.
+  - Extended generation-keyed `rq_prep_cache` (MMVQ) and `rq_mmq_cache` (dense MMQ, MoE `MUL_MAT_ID` MMQ, dense `mmq-few`) to `RQ2`, `RQ3`, `RQ3P16`, `RQ4`, `RQFP4`, `RQ6`, and `RQ8` (`curr_stream_no == 0`, `src_tensor + src_data` guarded).
+- **MMQ Gate+Up+GLU fusion & producer `q8_1` scratch fusion for all RQ types:**
+  - Enabled fused MMQ Gate+Up+GLU for all 7 native RQ types (dense + MoE `MUL_MAT_ID`).
+  - Generalized `RMSNorm -> MUL` and `FlashAttn` (`combine_results` + `stream_k_fixup_uniform`) rotated `q8_1` scratch emission to all 7 RQ types with batch-independent scratch sizing.
+- **Zero-register-overhead `MMVQ_FUSION_BIAS` (`mmvq.cu`):** Enabled lightweight `MUL_MAT + ADD` (`ncols_dst == 1`) epilog fusion for all RQ types while keeping full Gate+Up+GLU MMVQ fusion disabled and uncompiled for non-RQ6 RQ types (preserving Phase 6C register budgets).
+
+### Validation
+
+- `ctest -R 'test-rq|test-quantize-fns'`: **10/10 PASS** (`test-rq-sync-cuda` expanded to **77/77** CPU-vs-CUDA parity cases across all 7 RQ types covering dense GLU, Norm+QKV+Bias 2-pass stale-hit, and MoE `MUL_MAT_ID` Gate+Up+SwiGLU with fusion both ON and OFF, `NMSE 3.9e-15..2.7e-6`).
+- Verified across 3 execution modes (GPU-only, CPU+RAM-only, half GPU + half CPU+RAM, MTP off) on `Qwen3.5-0.8B` & `SmolLM3-3B` (`RQ3_K_L / RQ4_K_L / RQ6_K_L / RQ8`, 8/8 gate PASS; GPU gains: `RQ8` +8%..+20% pp / +7.6%..+14.4% tg, `RQ4_K_L` +7%..+11% pp / +3.5%..+7.8% tg, `RQ3_K_L` +6.4%..+10.3% tg, `SmolLM3 RQ6_K_L` +4.5%..+12% pp / +3.6% tg; 0 anti-garbage failures) and `Qwen4-35B-A3B` MoE (`RQ4_K_L`, exact 0.00 MiB VRAM parity, lossless quality/speed parity across all 3 modes).
+
 ## [rq-v1.6.1] - 2026-12-25
 
 ### Fixed
