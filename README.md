@@ -4,7 +4,7 @@
 
 [![License: MITNCS-1.0](https://img.shields.io/badge/license-MITNCS--1.0-orange.svg)](LICENSE)
 
-**Latest tag:** [`rq-v1.6.0`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.6.0) · **Upstream llama.cpp base:** `055a5ff6d`
+**Latest tag:** [`rq-v1.6.1`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.6.1) · **Upstream llama.cpp base:** `055a5ff6d`
 
 Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, **`RQ6`**, `RQFP4`, native `RQ8`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
@@ -51,7 +51,7 @@ cmake --build build-cpu --config Release -j \
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.6.0 (upstream base 055a5ff6d)
+# rq-version: rq-v1.6.1 (upstream base 055a5ff6d)
 ```
 
 ## Quantize and run
@@ -100,7 +100,7 @@ Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`
 
 ```text
 version: 1.2.0-dev (build ..., commit ...)
-rq-version: rq-v1.6.0 (upstream base 055a5ff6d)
+rq-version: rq-v1.6.1 (upstream base 055a5ff6d)
 ```
 
 Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; do not renumber either. See [`CHANGELOG.md`](CHANGELOG.md) for the compatibility policy.
@@ -108,7 +108,7 @@ Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `
 ## Validation status
 
 - CUDA kernels validated on RTX 4090 (`sm_89`); CPU build and RQ tests are exercised in CI-style local builds.
-- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.6.0`).
+- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.6.1`).
 - Pre-built binaries are not committed to Git. Release tags mark source snapshots; build from source unless a binary is attached to a release.
 
 ## Reporting issues

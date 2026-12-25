@@ -2,6 +2,24 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.6.1] - 2026-12-25
+
+### Fixed
+
+- **CPU/CUDA safety & correctness (Step 1):** Fixed 32-byte alignment UB on `amax_l` in `quantize_row_q8_K_rq6_rot` and removed dead AVX2 branch; moved 24 MiB RQ6 CUDA activation caches to lazy allocation with `ctx.curr_stream_no == 0` guard; made `quantize_rq_sign_mask` per-slot lazy and avoided spurious RQ4 sign init on RQ6 MoE scatter; restored `b <= MMVQ_MAX_BATCH_SIZE` (`<= 8`) norm scratch path.
+- **Hybrid MoE `--load-mode none` auto `CPU_REPACK` (Step 2):** Prevented `CUDA_Host` from preempting `CPU_REPACK` for `RQ2/RQ3/RQ3P16/RQ4/RQFP4` when `--no-host` is omitted (`7.35×` decode speedup and `3×` faster load on Qwen4-35B-A3B `m20` hybrid), while automatically preserving pinned `CUDA_Host` when `--moe-cache-mib` / `--moe-cache-fit` or `LLAMA_RQ_KEEP_HOST=1` is active.
+- **`RQ3P16` MMA scale precision (Step 3):** Replaced power-of-two `d_q8` in `ggml_cuda_mmq_load_tiles_rq3p16` with full `[-127, 127]` range (`amax_b / 127`), reducing MMQ NMSE by ~5× (`8.00e-6 -> 1.67e-6`).
+
+### Changed
+
+- **Few-row MMQ `n <= 24` & `RQ6` (`n >= 9`) (Step 2):** Lifted stale `ncols > 8` restriction for dense RQ types (`+11.4%..+21.8%` `pp16/pp24` on SmolLM3-3B) and enabled `RQ6` `mmq-few` at `min_ncols = 9` (preserving fused `MMVQ + rq6_prep_cache` for `n <= 8`); unified `quantize_mmq_few_q8_1` sign application via bitmask XOR.
+- **`RQ6` WHT-32 quantizer quality (Step 3):** Switched `quantize_row_rq6_ref` from `rmse_type = 1` (`w = x^2`) to `rmse_type = 4` (`w = sqrt(|x|)`) with safe `[-128, 127]` scale clamping and zero-subblock guard (`0` extra BPW, ~10% faster quantize). On Qwen4-35B-A3B `M1-RQ6` (`m20` hybrid), EN `b512` max KLD dropped `6.62 -> 1.04` (`-84.4%`), mean KLD `-36.6%`, TR `-8.2%..-11.2%`, and 19-prompt improved `14 -> 15/19`; SmolLM3-3B `RQ6_K_L` EN/TR/OOD max KLD dropped `-48.3% / -23.1% / -64.9%`.
+
+### Validation
+
+- `ctest -R 'test-rq|test-quantize-fns'`: **10/10 PASS** (`test-rq6-cuda` 21/21, `test-rq-sync-cuda` 28/28, `test-rq8-cuda` 12/12, `test-rq-repack-cpu` 0 failures).
+- Verified across `Qwen3.5-0.8B`, `SmolLM3-3B`, and `Qwen4-35B-A3B` MoE (`--n-cpu-moe 20`, half GPU + half CPU+RAM, external BF16 PLE, MTP off) with 6-cell KLD, 19-prompt + anti-garbage (0 failures), and interleaved ABBA benchmarks.
+
 ## [rq-v1.6.0] - 2026-12-24
 
 ### Added

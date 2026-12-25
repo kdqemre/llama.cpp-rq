@@ -1,6 +1,6 @@
 # RQ formats and recipes
 
-This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.6.0`**; latest merged upstream base: **`055a5ff6d`** (upstream `llama.cpp`, 2026-12-19).
+This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.6.1`**; latest merged upstream base: **`055a5ff6d`** (upstream `llama.cpp`, 2026-12-19).
 
 ## Why rotation
 
