@@ -87,7 +87,8 @@ int main(void) {
     if (!cpu) cpu=ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     GGML_ASSERT(cpu);
     const ggml_type types[] = {GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ4, GGML_TYPE_RQFP4, GGML_TYPE_RQ3P16, GGML_TYPE_RQ6, GGML_TYPE_RQ8};
-    const int64_t ns[] = {1,4,64};
+    // n=1 (MMVQ), n=4 (mmq-few ncg=1), n=16 (mmq-few ncg=2), n=64 (tam MMQ) kapsanır.
+    const int64_t ns[] = {1,4,16,64};
     bool ok=true;
     for (ggml_type t : types) for (int64_t n : ns) {
         // m=128 ile gerçek non-fallback MMQ ve RQ6 füzyonlu MMQ/MMVQ yollarını da doğrula.

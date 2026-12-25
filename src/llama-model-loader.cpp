@@ -1491,15 +1491,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // mmap modunda host tamponu kullanılamaz; ayrıca --load-mode none ile RQ2/3/3P16/4/FP4
+        // tensörleri CUDA_Host'a düşerse CPU'da skaler ters-WHT'ye (10x-30x yavaş) inmemesi için
+        // LLAMA_RQ_KEEP_HOST=1 (ör. moe_cache) açık değilse CPU_REPACK ekstra tamponunu tercih et.
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        const bool is_rq_repack_type =
+            t_meta->type == GGML_TYPE_RQ2    ||
+            t_meta->type == GGML_TYPE_RQ3    ||
+            t_meta->type == GGML_TYPE_RQ3P16 ||
+            t_meta->type == GGML_TYPE_RQ4    ||
+            t_meta->type == GGML_TYPE_RQFP4;
+        const bool rq_keep_host = std::getenv("LLAMA_RQ_KEEP_HOST") != nullptr &&
+                                  std::strcmp(std::getenv("LLAMA_RQ_KEEP_HOST"), "0") != 0;
+        if (buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
+            (use_mmap || (is_rq_repack_type && !rq_keep_host))) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
             }
-            // Mmap cannot back a host buffer; when downgrading, still try CPU
-            // extra buffer types (e.g. CPU_REPACK) before the plain CPU buffer.
             ggml_backend_buffer_type_t fallback = nullptr;
             if (buft_list_cpu != nullptr) {
                 for (const auto & cur : *buft_list_cpu) {
@@ -1512,7 +1521,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     }
                 }
             }
-            buft = fallback ? fallback : ggml_backend_dev_buffer_type(cpu_dev);
+            if (use_mmap) {
+                buft = fallback ? fallback : ggml_backend_dev_buffer_type(cpu_dev);
+            } else if (fallback && fallback != ggml_backend_dev_buffer_type(cpu_dev)) {
+                // Yalnızca gerçek bir ekstra tampon (CPU_REPACK) bulunduğunda CUDA_Host yerine ona geç.
+                buft = fallback;
+            }
         }
 
         if (buft != buft_list->front().second) {

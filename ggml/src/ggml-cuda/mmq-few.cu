@@ -47,6 +47,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_RQFP4:   return mmq_few_unit_size_of<GGML_TYPE_RQFP4>();
         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
         case GGML_TYPE_Q6_K:    return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
+        case GGML_TYPE_RQ6:     return mmq_few_unit_size_of<GGML_TYPE_Q6_K>(); // block_q6_K ile bayt-özdeş
         case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
         case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
@@ -68,12 +69,12 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const 
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
 // F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_RQ3P16 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_RQ6 || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_RQ3P16 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
-// A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
+// Üçüncü halka aşaması yalnızca Q6_K/RQ6 için hız kazandırır; diğer tipler büyük matrislerde yavaşlar.
 static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type) {
-    return type == GGML_TYPE_Q6_K ? 3 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_RQ6 ? 3 : 2;
 }
 
 // The src0 data of a ring stage does not fill whole 16 byte chunks, it is copied from the preceding 16 byte boundary.
@@ -1793,7 +1794,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
     GGML_ASSERT(!ggml_cuda_is_rq_type(src0->type) || src0->type == GGML_TYPE_RQ4 ||
                 src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
-                src0->type == GGML_TYPE_RQFP4);
+                src0->type == GGML_TYPE_RQFP4 || src0->type == GGML_TYPE_RQ6);
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
@@ -1874,16 +1875,17 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
 
         src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
+        const bool rq6_rot   = src0->type == GGML_TYPE_RQ6;
         const bool rq_rotate = src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 ||
                                src0->type == GGML_TYPE_RQ3P16 || src0->type == GGML_TYPE_RQ2 ||
-                               src0->type == GGML_TYPE_RQFP4 || q8_rot;
+                               src0->type == GGML_TYPE_RQFP4 || rq6_rot || q8_rot;
         const bool rq3_signs = src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16;
         const bool rq2_signs = src0->type == GGML_TYPE_RQ2;
         if (rq_rotate) {
             GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1));
         }
         quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), src0->type == GGML_TYPE_NVFP4,
-            rq_rotate, rq3_signs, rq2_signs, ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+            rq_rotate, rq3_signs, rq2_signs, rq6_rot, ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
     }
 
     switch (src0->type) {
@@ -1915,6 +1917,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_RQ6:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
         case GGML_TYPE_IQ3_S:
@@ -2005,6 +2008,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_RQFP4:  return 6;
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
+        // RQ6'nın n<=8 MMVQ yolu füzyonlu Gate+Up+GLU + rq6_prep_cache kullandığı için
+        // mmq-few yalnızca MMVQ sınırı aşıldığında (n=9..24) devreye girmelidir.
+        case GGML_TYPE_RQ6:    return MMVQ_MAX_BATCH_SIZE + 1;
         case GGML_TYPE_Q8_0:   return 5;
         case GGML_TYPE_RQ8:    return 5;
         case GGML_TYPE_IQ3_S:  return 5;
@@ -2016,7 +2022,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     if (ggml_cuda_is_rq_type(src0->type) && src0->type != GGML_TYPE_RQ4 &&
         src0->type != GGML_TYPE_RQ3 && src0->type != GGML_TYPE_RQ3P16 &&
-        src0->type != GGML_TYPE_RQ2 && src0->type != GGML_TYPE_RQFP4) {
+        src0->type != GGML_TYPE_RQ2 && src0->type != GGML_TYPE_RQFP4 &&
+        src0->type != GGML_TYPE_RQ6) {
         return false;
     }
     if (ids && ggml_rq_is_q8_rot_type(src0->type)) {
@@ -2028,9 +2035,11 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     if (src0->type == GGML_TYPE_RQ4 || src0->type == GGML_TYPE_RQ3 || src0->type == GGML_TYPE_RQ3P16 ||
-        src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4 || ggml_rq_is_q8_rot_type(src0->type)) {
-        // Dense only: the rotated F32 staging buffer is contiguous.
-        if (ids || ncols > MMVQ_MAX_BATCH_SIZE || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+        src0->type == GGML_TYPE_RQ2 || src0->type == GGML_TYPE_RQFP4 || src0->type == GGML_TYPE_RQ6 ||
+        ggml_rq_is_q8_rot_type(src0->type)) {
+        // Yoğun (dense) yol: in-register WHT+q8_1 hazırlığı ncg=1..3 (n <= 24) aralığının tamamını destekler.
+        // MoE (ids) ve WMMA yolu henüz döndürmeli quantizer içermediği için hariç tutulur.
+        if (ids || mmq_few_use_wmma(cc) || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
             return false;
         }
     }

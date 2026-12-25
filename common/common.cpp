@@ -2169,6 +2169,18 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
+    // MoE VRAM önbelleği açıkken (pinned CUDA_Host gerektirdiği için) RQ tensörlerinin
+    // CPU_REPACK'e yönlendirilmesini engelle; aksi halde --no-host gerektirmeden CPU_REPACK çalışır.
+    if (params.moe_cache_size > 0 || params.moe_cache_fit) {
+#if defined(_WIN32)
+        if (std::getenv("LLAMA_RQ_KEEP_HOST") == nullptr) {
+            _putenv_s("LLAMA_RQ_KEEP_HOST", "1");
+        }
+#else
+        setenv("LLAMA_RQ_KEEP_HOST", "1", 0);
+#endif
+    }
+
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {

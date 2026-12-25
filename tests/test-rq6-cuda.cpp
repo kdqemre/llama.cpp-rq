@@ -143,9 +143,9 @@ int main() {
     GGML_ASSERT(cpu);
     bool ok = true;
 
-    // m=32 (küçük) ve m=128 (gerçek non-fallback MMQ) şekillerinde n=1, 8, 64 paritesi.
+    // m=32 (küçük) ve m=128 (gerçek non-fallback MMQ & mmq-few ncg=1..3) şekillerinde parite.
     for (int64_t m : {32, 128}) {
-        for (int64_t n : {1, 8, 64}) {
+        for (int64_t n : {1, 4, 8, 16, 24, 64}) {
             g_mm = {m, n, 8*QK};
             std::vector<float> f32a, f32b(g_mm.k*g_mm.n);
             auto q = pack_rq6(g_mm.m, g_mm.k, 0x1234u + (uint32_t) (n + m * 7), f32a);
@@ -155,7 +155,7 @@ int main() {
             auto a = run(cpu, build_mm, in, "out");
             auto b = run(cuda, build_mm, in, "out");
             char label[80]; std::snprintf(label, sizeof(label), "MUL_MAT m=%lld n=%lld", (long long) m, (long long) n);
-            ok = check(a, b, label, 1.0, n <= 8 ? 2e-3 : 1e-4) && ok;
+            ok = check(a, b, label, 1.0, n <= 24 ? 2e-3 : 1e-4) && ok;
         }
     }
 
