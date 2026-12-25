@@ -6,7 +6,7 @@
 #include "norm.cuh"
 #include "mmvq.cuh"
 #include "convert.cuh"
-#include "rq6-signs.cuh"
+#include "rq6-prep.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -136,32 +136,14 @@ struct rms_norm_convert_dst {
     int64_t     stride_row     = 0;
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
-    bool        rq6_rotate     = false;
-    uint32_t    rq6_sign_mask  = 0;
+    uint8_t     rot_mode       = 0; // 0: standart, 1: RQ (ds.y=0), 2: RQ (ds.y=qsum tamsayı toplam)
+    uint32_t    rq_sign_mask   = 0;
     bool        skip_dst       = false;
 };
 
-static uint32_t rq6_norm_sign_mask() {
-    static const uint32_t mask = []() {
-        uint32_t m = 0;
-        float h[32];
-        if (ggml_rq_get_signs(GGML_TYPE_RQ6, h)) {
-            for (int i = 0; i < 32; ++i) {
-                if (h[i] >= 0.0f) {
-                    m |= (1u << i);
-                }
-            }
-        }
-        return m;
-    }();
-    return mask;
-}
-
-// Rotate a group of 32 float values held as 4 floats on each of 8 consecutive
-// warp lanes (lane8 = lane & 7): apply RQ6 signs then forward WHT-32.
-// Returns the unnormalized WHT; the caller applies 1/sqrt(32) only to the
-// stored block scale, which is algebraically identical for quantization.
-static __device__ __forceinline__ float4 rq6_wht32_8lanes(float4 v, int lane8, uint32_t sign_mask) {
+// 8 ardışık warp şeridinde (lane8 = lane & 7) tutulan 32 float değere RQ işaret maskesi + ileri WHT-32 uygular.
+// Normalizasyonsuz WHT döndürür; 1/sqrt(32) yalnızca blok ölçeğine katlanır (kuantizasyon için cebirsel özdeş).
+static __device__ __forceinline__ float4 rq_wht32_8lanes(float4 v, int lane8, uint32_t sign_mask) {
     const uint32_t base = 4u * (uint32_t) lane8;
     const uint32_t neg = (~(sign_mask >> base)) & 0xFu;
     v.x = __uint_as_float(__float_as_uint(v.x) ^ ((neg & 1u) ? 0x80000000u : 0u));
@@ -332,8 +314,8 @@ static __global__ void rms_norm_f32(const T *     x,
                             v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
                                             ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
                         }
-                        if (convert.rq6_rotate) {
-                            v = rq6_wht32_8lanes(v, tid & 7, convert.rq6_sign_mask);
+                        if (convert.rot_mode != 0) {
+                            v = rq_wht32_8lanes(v, tid & 7, convert.rq_sign_mask);
                         }
 
                         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -346,8 +328,9 @@ static __global__ void rms_norm_f32(const T *     x,
                         const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z * inv_d);
                         const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w * inv_d);
 
-                        const int sum = convert.rq6_rotate ? 0 : warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
-                        const float d_out = convert.rq6_rotate ? d * 0.1767766952966369f : d;
+                        // rot_mode == 1 (RQ6/RQ8) ds.y okumaz; rot_mode == 2 (RQ4/RQFP4/RQ3/RQ2) tamsayı qsum bekler.
+                        const int sum = (convert.rot_mode == 1) ? 0 : warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+                        const float d_out = (convert.rot_mode != 0) ? d * 0.1767766952966369f : d;
 
                         if (valid) {
                             block_q8_1 * b = q8c + i/8;
@@ -355,7 +338,9 @@ static __global__ void rms_norm_f32(const T *     x,
                             qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
                             ((char4 *) b->qs)[i % 8] = qv;
                             if (i % 8 == 0) {
-                                b->ds = make_half2(d_out, convert.rq6_rotate ? 0.0f : d_out * sum);
+                                const float ds_y = (convert.rot_mode == 0) ? (d_out * sum)
+                                                 : (convert.rot_mode == 2 ? (float) sum : 0.0f);
+                                b->ds = make_half2(d_out, ds_y);
                             }
                         }
                     }
@@ -1077,11 +1062,33 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
-        convert.rq6_rotate     = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6) != 0;
-        convert.skip_dst       = ggml_get_op_params_i32(scratch, 3) != 0;
-        if (convert.rq6_rotate) {
-            ggml_cuda_rq6_init_signs();
-            convert.rq6_sign_mask = rq6_norm_sign_mask();
+        convert.skip_dst       = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_SKIP_DST) != 0;
+        const int sc_rot       = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROT_MODE);
+        switch (sc_rot) {
+            case GGML_CUDA_CONVERT_ROT_RQ6:
+                convert.rot_mode     = 1;
+                convert.rq_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ6);
+                break;
+            case GGML_CUDA_CONVERT_ROT_RQ8_NOSUM:
+                convert.rot_mode     = 1;
+                convert.rq_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ8);
+                break;
+            case GGML_CUDA_CONVERT_ROT_RQ4_SUM:
+                convert.rot_mode     = 2;
+                convert.rq_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ4);
+                break;
+            case GGML_CUDA_CONVERT_ROT_RQ3_SUM:
+                convert.rot_mode     = 2;
+                convert.rq_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ3);
+                break;
+            case GGML_CUDA_CONVERT_ROT_RQ2_SUM:
+                convert.rot_mode     = 2;
+                convert.rq_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ2);
+                break;
+            default:
+                convert.rot_mode     = 0;
+                convert.rq_sign_mask = 0;
+                break;
         }
 
         if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&

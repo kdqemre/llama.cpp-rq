@@ -1028,15 +1028,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
-    if (rq6_prep_cache_data != nullptr) {
-        CUDA_CHECK(cudaFree(rq6_prep_cache_data));
-        rq6_prep_cache_data = nullptr;
-        rq6_prep_cache_size = 0;
+    if (rq_prep_cache_data != nullptr) {
+        CUDA_CHECK(cudaFree(rq_prep_cache_data));
+        rq_prep_cache_data = nullptr;
+        rq_prep_cache_size = 0;
     }
-    if (rq6_mmq_cache_data != nullptr) {
-        CUDA_CHECK(cudaFree(rq6_mmq_cache_data));
-        rq6_mmq_cache_data = nullptr;
-        rq6_mmq_cache_size = 0;
+    if (rq_mmq_cache_data != nullptr) {
+        CUDA_CHECK(cudaFree(rq_mmq_cache_data));
+        rq_mmq_cache_data = nullptr;
+        rq_mmq_cache_size = 0;
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -1332,7 +1332,10 @@ bool ggml_cuda_mxfp8_f16_eligible(
     if (q8r && !ggml_cuda_q8r_f16_enabled()) {
         return false;
     }
-    if (src0->buffer == nullptr || !ggml_backend_buffer_is_cuda(src0->buffer)) {
+    // Geçici hesaplama/op_offload tamponlarındaki kopyalar kalıcı ağırlık değildir;
+    // bunlara FP16 shadow açmak set_tensor invalidation sonrası CUDA Graph use-after-free'ye yol açar.
+    if (src0->buffer == nullptr || !ggml_backend_buffer_is_cuda(src0->buffer) ||
+        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
     if (q8r) {
@@ -3235,7 +3238,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
-    cuda_ctx->rq6_prep_generation++;
+    cuda_ctx->rq_act_generation++;
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

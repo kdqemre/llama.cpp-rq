@@ -50,10 +50,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
-    if ((ggml_cuda_is_rq_type(ffn_up->src[0]->type) && ffn_up->src[0]->type != GGML_TYPE_RQ6) ||
-        ggml_rq_is_q8_rot_type(ffn_up->src[0]->type) ||
-        (ggml_cuda_is_rq_type(ffn_gate->src[0]->type) && ffn_gate->src[0]->type != GGML_TYPE_RQ6) ||
-        ggml_rq_is_q8_rot_type(ffn_gate->src[0]->type)) {
+    // Legacy Q8_0 rotasyonu için füzyon desteklenmez; tüm yerel RQ tipleri MMQ füzyonuna uygundur
+    // (MMVQ Gate+Up+GLU kısıtı ggml_cuda_should_fuse_mul_mat_vec_q içinde korunur).
+    if ((ffn_up->src[0]->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled()) ||
+        (ffn_gate->src[0]->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled())) {
         return false;
     }
 
@@ -163,13 +163,23 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool bias_only) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    if ((ggml_cuda_is_rq_type(src0->type) && src0->type != GGML_TYPE_RQ6) ||
-        ggml_rq_is_q8_rot_type(src0->type)) {
+    const bool legacy_q8_rot = src0->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled();
+    if (legacy_q8_rot) {
+        return false;
+    }
+    const bool is_non_rq6_rq = (ggml_cuda_is_rq_type(src0->type) || src0->type == GGML_TYPE_RQ8) &&
+                               src0->type != GGML_TYPE_RQ6;
+    // Faz 6C NO-GO: RQ6 dışındaki RQ tiplerinde tam Gate+Up+GLU MMVQ füzyonu kapalıdır;
+    // yalnızca sıfır-ek-register hafif MUL_MAT+ADD (bias_only=true, ncols_dst==1) epilogu açılır.
+    if (is_non_rq6_rq && !bias_only) {
+        return false;
+    }
+    if (is_non_rq6_rq && bias_only && tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] != 1) {
         return false;
     }
 
@@ -239,6 +249,10 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
+    // Shared-expert MMVQ füzyonu yalnızca RQ6 (ve non-RQ) tiplerinde aktiftir; diğer RQ tiplerinde düğüm döndürme.
+    if ((ggml_cuda_is_rq_type(weight->type) || weight->type == GGML_TYPE_RQ8) && weight->type != GGML_TYPE_RQ6) {
+        return false;
+    }
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
             !ggml_is_contiguous(shared_up->src[1]) || !ggml_is_matrix(shared_up->src[1]) ||
@@ -261,7 +275,8 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
 
-    const ggml_type wtype = x_up->type == GGML_TYPE_RQ6 ? GGML_TYPE_Q6_K : x_up->type;
+    const ggml_type wtype = x_up->type == GGML_TYPE_RQ6 ? GGML_TYPE_Q6_K :
+                            x_up->type == GGML_TYPE_RQ8 ? GGML_TYPE_Q8_0 : x_up->type;
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(wtype) ||
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
         return false;
@@ -291,11 +306,14 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
-    const bool up_rq6 = up->src[0]->type == GGML_TYPE_RQ6;
-    const bool gate_rq6 = gate->src[0]->type == GGML_TYPE_RQ6;
-    if ((ggml_cuda_is_rq_type(up->src[0]->type) && !up_rq6) || ggml_rq_is_q8_rot_type(up->src[0]->type) ||
-        (ggml_cuda_is_rq_type(gate->src[0]->type) && !gate_rq6) || ggml_rq_is_q8_rot_type(gate->src[0]->type) ||
-        (up_rq6 && !gate_rq6) || (!up_rq6 && gate_rq6)) {
+    const bool up_legacy_q8   = up->src[0]->type   == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled();
+    const bool gate_legacy_q8 = gate->src[0]->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled();
+    if (up_legacy_q8 || gate_legacy_q8) {
+        return false;
+    }
+    const bool up_is_rq   = ggml_cuda_is_rq_type(up->src[0]->type)   || up->src[0]->type   == GGML_TYPE_RQ8;
+    const bool gate_is_rq = ggml_cuda_is_rq_type(gate->src[0]->type) || gate->src[0]->type == GGML_TYPE_RQ8;
+    if (up_is_rq != gate_is_rq || (up_is_rq && up->src[0]->type != gate->src[0]->type)) {
         return false;
     }
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
@@ -331,10 +349,9 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
         return false;
     }
 
-    // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
-    if (up_rq6) {
-        // RQ6 pays an extra activation rotation in MMQ; fusing gate/up and GLU removes one
-        // quantization/prep and lets the fused kernel share the activation across both weights.
+    // Tüm yerel RQ tipleri MMQ'da ekstra WHT-32 aktivasyon döndürmesi öder; Gate+Up+GLU füzyonu
+    // ikinci aktivasyon kuantizasyonunu ve ara küresel bellek trafiğini kaldırır.
+    if (up_is_rq) {
         return true;
     }
     const ggml_type wtype = x_up->type;
@@ -2575,7 +2592,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, /*bias_only=*/true)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
@@ -2816,21 +2833,14 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
-const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type,
+                                      const int expected_rot_mode) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
     }
 
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
-    const ggml_tensor * scratch  = nullptr;
-    if (producer->op == GGML_OP_MUL) {
-        scratch = ggml_cuda_convert_scratch(producer);
-    } else if (producer->op == GGML_OP_FLASH_ATTN_EXT && producer->extra != nullptr) {
-        const ggml_tensor * s = (const ggml_tensor *) producer->extra;
-        if (s->op == GGML_OP_NONE && s->type == GGML_TYPE_I8 && s->extra == producer) {
-            scratch = s;
-        }
-    }
+    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
     const bool shape_ok = producer->ne[0] == src1->ne[0] ||
         (producer->op == GGML_OP_FLASH_ATTN_EXT && src1->ne[0] == producer->ne[0]*producer->ne[1]);
     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
@@ -2841,6 +2851,14 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     // written in the current graph_compute call, for all rows of src1
     if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
             ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+        return nullptr;
+    }
+
+    // Döndürme modu uyumluluğu: RQ8 (ds.y okumaz) ortak RQ4 işaretli RQ4_SUM scratch'ini güvenle tüketebilir.
+    const int actual_rot = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROT_MODE);
+    const bool rot_ok = actual_rot == expected_rot_mode ||
+        (expected_rot_mode == GGML_CUDA_CONVERT_ROT_RQ8_NOSUM && actual_rot == GGML_CUDA_CONVERT_ROT_RQ4_SUM);
+    if (!rot_ok) {
         return nullptr;
     }
 
@@ -2879,12 +2897,45 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         return env == nullptr || atoi(env) != 0;
     }();
 
+    // Tüketici ağırlık tipini üretici q8_1 döndürme moduna eşle.
+    auto consumer_rot_mode = [](const ggml_type t) -> int {
+        switch (t) {
+            case GGML_TYPE_RQ6:    return GGML_CUDA_CONVERT_ROT_RQ6;
+            case GGML_TYPE_RQ4:
+            case GGML_TYPE_RQFP4:  return GGML_CUDA_CONVERT_ROT_RQ4_SUM;
+            case GGML_TYPE_RQ8:    return GGML_CUDA_CONVERT_ROT_RQ8_NOSUM;
+            case GGML_TYPE_RQ3:
+            case GGML_TYPE_RQ3P16: return GGML_CUDA_CONVERT_ROT_RQ3_SUM;
+            case GGML_TYPE_RQ2:    return GGML_CUDA_CONVERT_ROT_RQ2_SUM;
+            default:
+                return (t == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled())
+                    ? GGML_CUDA_CONVERT_ROT_RQ8_NOSUM
+                    : GGML_CUDA_CONVERT_ROT_NONE;
+        }
+    };
+    auto merge_rot_mode = [](int & cur, bool & conflict, const int req) {
+        if (cur < 0) {
+            cur = req;
+            return;
+        }
+        if (cur == req) {
+            return;
+        }
+        // RQ4/RQFP4 (qsum gerekli) ile RQ8 (ds.y önemsiz, aynı işaret maskesi) birleşebilir -> RQ4_SUM.
+        if ((cur == GGML_CUDA_CONVERT_ROT_RQ4_SUM && req == GGML_CUDA_CONVERT_ROT_RQ8_NOSUM) ||
+            (cur == GGML_CUDA_CONVERT_ROT_RQ8_NOSUM && req == GGML_CUDA_CONVERT_ROT_RQ4_SUM)) {
+            cur = GGML_CUDA_CONVERT_ROT_RQ4_SUM;
+            return;
+        }
+        conflict = true;
+    };
+
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
         int norm; // the RMS_NORM, the MUL is norm + 1
         int last; // the last node that may read the converted rows, -1 if none
-        bool has_rq6 = false;
-        bool has_other = false;
+        int rot_mode = -1;
+        bool conflict = false;
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2902,14 +2953,14 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1, false, false };
+        producers[mul] = { i, -1, -1, false };
     }
 
     struct flash_producer_info {
         int node;
         int last;
-        bool has_rq6 = false;
-        bool has_other = false;
+        int rot_mode = -1;
+        bool conflict = false;
     };
     std::unordered_map<const ggml_tensor *, flash_producer_info> flash_producers;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -2918,10 +2969,12 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         node->extra = nullptr;
-        if (!enabled || node->type != GGML_TYPE_F32 || node->ne[0] % 32 != 0 || node->ne[2]*node->ne[3] != 1) {
+        // Batch boyutundan bağımsız topoloji: hidden MATRIX_ROW_PADDING katı ve DV 32'nin katı olmalıdır.
+        const int64_t hidden = node->ne[0]*node->ne[1];
+        if (!enabled || node->type != GGML_TYPE_F32 || node->ne[0] % 32 != 0 || hidden % MATRIX_ROW_PADDING != 0) {
             continue;
         }
-        flash_producers[node] = { i, -1, false, false };
+        flash_producers[node] = { i, -1, -1, false };
     }
 
     if (producers.empty() && flash_producers.empty()) {
@@ -2938,31 +2991,24 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
             continue;
         }
+        const int req_rot = consumer_rot_mode(src0->type);
         const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
         auto it = producers.find(producer);
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
-            if (src0->type == GGML_TYPE_RQ6) {
-                it->second.has_rq6 = true;
-            } else {
-                it->second.has_other = true;
-            }
+            merge_rot_mode(it->second.rot_mode, it->second.conflict, req_rot);
         }
         auto fit = flash_producers.find(producer);
         if (fit != flash_producers.end() && j > fit->second.node &&
                 src1->ne[0] == fit->first->ne[0]*fit->first->ne[1] &&
                 ggml_nelements(fit->first) == ggml_nelements(src1)) {
             fit->second.last = std::max(fit->second.last, ggml_cuda_convert_chain_end(cgraph, j));
-            if (src0->type == GGML_TYPE_RQ6) {
-                fit->second.has_rq6 = true;
-            } else {
-                fit->second.has_other = true;
-            }
+            merge_rot_mode(fit->second.rot_mode, fit->second.conflict, req_rot);
         }
     }
 
     for (auto & [producer, info] : producers) {
-        if (info.last < 0 || (info.has_rq6 && info.has_other)) {
+        if (info.last < 0 || info.conflict || info.rot_mode < 0) {
             continue;
         }
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
@@ -2971,21 +3017,20 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         // Always keep the F32 dst: prefill MMQ reads it directly and does not use the Q8 scratch.
         const bool skip_dst = false;
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
-        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6, info.has_rq6 ? 1 : 0);
-        ggml_set_op_params_i32(scratch, 3, skip_dst ? 1 : 0);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROT_MODE, info.rot_mode);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_SKIP_DST, skip_dst ? 1 : 0);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }
     for (auto & [producer, info] : flash_producers) {
-        if (info.last < 0 || !info.has_rq6 || info.has_other) {
+        if (info.last < 0 || info.conflict || info.rot_mode <= GGML_CUDA_CONVERT_ROT_NONE) {
             continue;
         }
-        const int64_t nrows = producer->ne[2]*producer->ne[3];
+        // Batch boyutundan bağımsız sabit boyut (MMVQ_MAX_BATCH_SIZE satır) ile graf yeniden tahsisini önle.
         const int64_t hidden = producer->ne[0]*producer->ne[1];
-        const int64_t hidden_padded = GGML_PAD(hidden, MATRIX_ROW_PADDING);
-        const size_t nbytes = (size_t) nrows * hidden_padded/QK8_1 * sizeof(block_q8_1);
+        const size_t nbytes = (size_t) MMVQ_MAX_BATCH_SIZE * hidden/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.node], cgraph->nodes[info.last]);
-        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6, 1);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROT_MODE, info.rot_mode);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }

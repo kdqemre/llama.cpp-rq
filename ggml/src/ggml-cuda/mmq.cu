@@ -4,6 +4,15 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 #include "rq4-prep.cuh"
+#include "rq6-prep.cuh"
+
+// Önbellek anahtarı için sıfır ofsetli view/reshape düğümünü kök tensöre indirger.
+static inline const ggml_tensor * mmq_cache_src_root(const ggml_tensor * t) {
+    if (t != nullptr && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) && t->view_src != nullptr && t->view_offs == 0) {
+        return t->view_src;
+    }
+    return t;
+}
 
 #include <climits>
 #include <cstdint>
@@ -197,6 +206,7 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+    const ggml_type orig_src0_type = src0->type;
     const bool legacy_q8_rot = src0->type == GGML_TYPE_Q8_0 && ggml_rq_q8_rot_enabled();
     const bool rq8_rot        = src0->type == GGML_TYPE_RQ8;
     const bool rq6_rot        = src0->type == GGML_TYPE_RQ6;
@@ -208,9 +218,8 @@ void ggml_cuda_mul_mat_q(
         src0_eff.type = rq6_rot ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0;
         src0 = &src0_eff;
     }
-    if ((was_rq && !rq6_rot) || q8_rot) {
-        // Fusion is rejected for RQ/Q8R in fusion.cu; never silently drop a
-        // fused GLU/weight-scale request if a new call site slips through.
+    if (legacy_q8_rot) {
+        // Legacy Q8_0 rotasyonu için füzyon desteklenmez; yalnızca yerel RQ tipleri füzyon alır.
         GGML_ASSERT(fusion == nullptr);
     }
 
@@ -218,9 +227,9 @@ void ggml_cuda_mul_mat_q(
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
     ggml_tensor gate_eff;
-    if (rq6_rot && gate) {
+    if ((rq6_rot || rq8_rot) && gate) {
         gate_eff = *gate;
-        gate_eff.type = GGML_TYPE_Q6_K;
+        gate_eff.type = rq6_rot ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0;
         gate = &gate_eff;
     }
     ggml_cuda_mm_fusion_args_device fusion_device = {};
@@ -328,61 +337,25 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
         char * src1_q8_1_ptr = nullptr;
-        bool rq6_cached = false;
-        static const bool rq6_mmq_cache_enabled = []() {
-            const char * e = getenv("GGML_CUDA_RQ6_MMQ_CACHE");
-            return e == nullptr || strcmp(e, "0") != 0;
-        }();
-        // Eşzamanlı akış yarışını önlemek için önbelleği yalnızca ana akışta (curr_stream_no == 0) kullan.
-        if (rq6_mmq_cache_enabled && rq6_rot && !use_native_fp4 && ctx.curr_stream_no == 0) {
+        bool rq_cached = false;
+        const bool is_rq_act = was_rq || q8_rot;
+        if (is_rq_act && !use_native_fp4) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
-            const bool hit = ctx.rq6_mmq_cache_valid &&
-                ctx.rq6_mmq_generation == ctx.rq6_prep_generation &&
-                ctx.rq6_mmq_stream == stream &&
-                ctx.rq6_mmq_src == src1 &&
-                ctx.rq6_mmq_src_data == src1->data &&
-                ctx.rq6_mmq_s01 == s11 && ctx.rq6_mmq_s02 == s12 && ctx.rq6_mmq_s03 == s13 &&
-                ctx.rq6_mmq_ne00 == ne10 && ctx.rq6_mmq_ne0 == ne10_padded &&
-                ctx.rq6_mmq_ne1 == ne11 && ctx.rq6_mmq_ne2 == ne12 && ctx.rq6_mmq_ne3 == ne13 &&
-                ctx.rq6_mmq_src1_type == (int) src1->type && ctx.rq6_mmq_layout == 0 &&
-                ctx.rq6_mmq_cache_size >= nbytes_src1_q8_1;
-            if (hit) {
-                src1_q8_1_ptr = (char *) ctx.rq6_mmq_cache_data;
-                rq6_cached = true;
-            } else {
-                bool can_cache = ctx.rq6_mmq_cache_size >= nbytes_src1_q8_1;
-                if (!can_cache) {
-                    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-                    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-                    if (capture == cudaStreamCaptureStatusNone) {
-                        if (ctx.rq6_mmq_cache_data != nullptr) {
-                            CUDA_CHECK(cudaFree(ctx.rq6_mmq_cache_data));
-                            ctx.rq6_mmq_cache_data = nullptr;
-                            ctx.rq6_mmq_cache_size = 0;
-                        }
-                        // İlk RQ6 MMQ kullanımında en az 16 MiB ayırarak tekrarlı yeniden tahsisi önle.
-                        const size_t alloc_bytes = nbytes_src1_q8_1 < (16u << 20) ? (size_t) (16u << 20) : nbytes_src1_q8_1;
-                        CUDA_CHECK(cudaMalloc(&ctx.rq6_mmq_cache_data, alloc_bytes));
-                        ctx.rq6_mmq_cache_size = alloc_bytes;
-                        can_cache = true;
-                    }
-                }
-                if (can_cache) {
-                    ctx.rq6_mmq_generation = ctx.rq6_prep_generation;
-                    ctx.rq6_mmq_stream = stream;
-                    ctx.rq6_mmq_src = src1;
-                    ctx.rq6_mmq_src_data = src1->data;
-                    ctx.rq6_mmq_s01 = s11; ctx.rq6_mmq_s02 = s12; ctx.rq6_mmq_s03 = s13;
-                    ctx.rq6_mmq_ne00 = ne10; ctx.rq6_mmq_ne0 = ne10_padded;
-                    ctx.rq6_mmq_ne1 = ne11; ctx.rq6_mmq_ne2 = ne12; ctx.rq6_mmq_ne3 = ne13;
-                    ctx.rq6_mmq_src1_type = (int) src1->type;
-                    ctx.rq6_mmq_layout = 0;
-                    ctx.rq6_mmq_cache_valid = true;
-                    src1_q8_1_ptr = (char *) ctx.rq6_mmq_cache_data;
-                }
-            }
+            ggml_cuda_rq_mmq_key key;
+            key.generation = ctx.rq_act_generation;
+            key.stream     = stream;
+            key.src_tensor = mmq_cache_src_root(src1);
+            key.src_data   = src1->data;
+            key.s01 = s11; key.s02 = s12; key.s03 = s13;
+            key.ne00 = ne10; key.ne0 = ne10_padded;
+            key.ne1 = ne11; key.ne2 = ne12; key.ne3 = ne13;
+            key.src1_type  = (int) src1->type;
+            key.sign_mask  = ggml_cuda_rq_get_sign_mask(orig_src0_type);
+            key.ds_layout  = (int) ggml_cuda_mmq_get_q8_1_ds_layout(src0->type, cc);
+            key.kind       = 0; // dense MMQ
+            src1_q8_1_ptr  = ggml_cuda_rq_mmq_cache_acquire(ctx, stream, key, nbytes_src1_q8_1, rq_cached);
         }
         if (src1_q8_1_ptr == nullptr) {
             src1_q8_1.alloc(nbytes_src1_q8_1);
@@ -392,7 +365,7 @@ void ggml_cuda_mul_mat_q(
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
 
-        if (!rq6_cached) {
+        if (!rq_cached) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -450,19 +423,51 @@ void ggml_cuda_mul_mat_q(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
-    {
-        GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
-        const int si1  = ids->nb[1] / ggml_element_size(ids);
-        const int sis1 = nb12 / nb11;
+    GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
+    const int si1  = ids->nb[1] / ggml_element_size(ids);
+    const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    // mm_ids_helper her zaman çalışır: atlanan yuvalar için dst_d sıfırlanır ve ids_dst/tile_spec üretilir.
+    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+    CUDA_CHECK(cudaGetLastError());
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
+    char * src1_q8_1_ptr = nullptr;
+    bool rq_moe_cached = false;
+    const bool is_rq_act = was_rq || q8_rot;
+    if (is_rq_act && !use_native_fp4) {
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12 = src1->nb[2] / ts_src1;
+        const int64_t s13 = src1->nb[3] / ts_src1;
+        ggml_cuda_rq_mmq_key key;
+        key.generation    = ctx.rq_act_generation;
+        key.stream        = stream;
+        key.src_tensor    = mmq_cache_src_root(src1);
+        key.src_data      = src1->data;
+        key.s01 = s11; key.s02 = s12; key.s03 = s13;
+        key.ne00 = ne10; key.ne0 = ne10_padded;
+        key.ne1 = ne11; key.ne2 = ne12; key.ne3 = ne13;
+        key.src1_type     = (int) src1->type;
+        key.sign_mask     = ggml_cuda_rq_get_sign_mask(orig_src0_type);
+        key.ds_layout     = (int) ggml_cuda_mmq_get_q8_1_ds_layout(src0->type, cc);
+        key.kind          = 1; // MoE MMQ (MUL_MAT_ID)
+        key.aux           = J_best;
+        key.ids_tensor    = mmq_cache_src_root(ids);
+        key.ids_data      = ids->data;
+        key.ne02          = ne02;
+        key.n_expert_used = n_expert_used;
+        key.si1           = si1;
+        key.sis1          = sis1;
+        key.dedup_bcast   = dedup_bcast;
+        src1_q8_1_ptr = ggml_cuda_rq_mmq_cache_acquire(ctx, stream, key, nbytes_src1_q8_1, rq_moe_cached);
+    }
+    if (src1_q8_1_ptr == nullptr) {
+        src1_q8_1.alloc(nbytes_src1_q8_1);
+        src1_q8_1_ptr = src1_q8_1.get();
+    }
     if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
         src1_scale.alloc(ne12*n_expert_used + J_best-1); // Needs to be padded for unconditional memory access.
     }
@@ -471,7 +476,7 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne12_flat = 1;
     const int64_t ne13_flat = 1;
 
-    {
+    if (!rq_moe_cached) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
@@ -486,17 +491,17 @@ void ggml_cuda_mul_mat_q(
             static constexpr size_t align_float8 = 32;
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
             if (dedup_bcast) {
-                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10,
+                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10,
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
-                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
         } else if (dedup_bcast) {
-            quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+            quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, rq4 || rq3 || rq2 || rqnv || rq6, rq3, rq2, rq6, stream);
         } else {
-            quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+            quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, rq4 || rq3 || rq2 || rqnv || rq6, rq3, rq2, rq6, stream);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -509,7 +514,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
+        src0_d, src0->type, (const int *) src1_q8_1_ptr, ids_dst.get(), tile_spec.get(), dst_d, dst->type,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,

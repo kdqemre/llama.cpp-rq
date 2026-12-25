@@ -165,32 +165,94 @@ struct ggml_cuda_internal_async;
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
 // The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
 enum ggml_cuda_convert_param {
-    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
-    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
-    GGML_CUDA_CONVERT_PARAM_ROTATED_RQ6 = 2, // rows are forward-RHT rotated for RQ6
+    GGML_CUDA_CONVERT_PARAM_NROWS    = 0, // Bu graph_compute çağrısında yazılan satır sayısı, 0: yok
+    GGML_CUDA_CONVERT_PARAM_TYPE     = 1, // Yazılan satırların ggml_type'ı
+    GGML_CUDA_CONVERT_PARAM_ROT_MODE = 2, // Döndürme modu (ggml_cuda_convert_rot_mode)
+    GGML_CUDA_CONVERT_PARAM_SKIP_DST = 3, // F32/BF16 hedef yazımını atla bayrağı
 };
 
-// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+// Scratch üreticisinin (RMS_NORM->MUL veya FLASH_ATTN_EXT) yazdığı q8_1 biçimi:
+// RQ4/RQFP4/RQ3/RQ2 ds.y'de tamsayı toplam (qsum) bekler; RQ6/RQ8/RQ3P16 ds.y okumaz.
+enum ggml_cuda_convert_rot_mode {
+    GGML_CUDA_CONVERT_ROT_NONE      = 0, // Standart (non-RQ): ds.y = d * sum
+    GGML_CUDA_CONVERT_ROT_RQ6       = 1, // RQ6 işaretleri, ds.y = 0
+    GGML_CUDA_CONVERT_ROT_RQ4_SUM   = 2, // RQ4/RQFP4 (+RQ8 uyumlu): RQ4 işaretleri, ds.y = qsum
+    GGML_CUDA_CONVERT_ROT_RQ8_NOSUM = 3, // Yalnızca RQ8: RQ4 işaretleri, ds.y = 0
+    GGML_CUDA_CONVERT_ROT_RQ3_SUM   = 4, // RQ3/RQ3P16: RQ3 işaretleri, ds.y = qsum
+    GGML_CUDA_CONVERT_ROT_RQ2_SUM   = 5, // RQ2: RQ2 işaretleri, ds.y = qsum
+};
+
+// Üretici düğümün (RMS_NORM->MUL veya FLASH_ATTN_EXT) convert scratch tensörünü döndürür.
+// Hem MUL hem FLASH_ATTN_EXT tanınarak CUDA Graph özellik değişim takibi de korunur.
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
-    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_FLASH_ATTN_EXT) || producer->extra == nullptr) {
         return nullptr;
     }
     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
-    return scratch;
+    if (producer->op == GGML_OP_MUL) {
+        GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+        return scratch;
+    }
+    if (scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer) {
+        return scratch;
+    }
+    return nullptr;
 }
 
-struct ggml_cuda_rq6_prep_key {
+// Genelleştirilmiş MMVQ RQ aktivasyon önbelleği anahtarı (tek graph_compute çağrısı içinde geçerli).
+// src_tensor + src_data birlikte tutulur: ggml-alloc adres yeniden kullanımında stale hit imkânsızdır.
+struct ggml_cuda_rq_prep_key {
     uint64_t generation = 0;
     cudaStream_t stream = nullptr;
-    const void * src = nullptr;
+    const void * src_tensor = nullptr;
+    const void * src_data = nullptr;
     int64_t ne00 = 0, s01 = 0, s02 = 0, s03 = 0;
     int64_t ne0 = 0, ne1 = 0, ne2 = 0, ne3 = 0;
+    uint32_t sign_mask = 0;
+    bool has_sum = false;
 
-    bool operator==(const ggml_cuda_rq6_prep_key & o) const {
-        return generation == o.generation && stream == o.stream && src == o.src &&
-               ne00 == o.ne00 && s01 == o.s01 && s02 == o.s02 && s03 == o.s03 &&
-               ne0 == o.ne0 && ne1 == o.ne1 && ne2 == o.ne2 && ne3 == o.ne3;
+    bool matches(const ggml_cuda_rq_prep_key & req) const {
+        return generation == req.generation && stream == req.stream &&
+               src_tensor == req.src_tensor && src_data == req.src_data &&
+               ne00 == req.ne00 && s01 == req.s01 && s02 == req.s02 && s03 == req.s03 &&
+               ne0 == req.ne0 && ne1 == req.ne1 && ne2 == req.ne2 && ne3 == req.ne3 &&
+               sign_mask == req.sign_mask && (!req.has_sum || has_sum);
+    }
+};
+
+// Genelleştirilmiş MMQ / MoE MMQ / mmq-few aktivasyon önbelleği anahtarı (tek graph_compute içinde geçerli).
+struct ggml_cuda_rq_mmq_key {
+    uint64_t generation = 0;
+    cudaStream_t stream = nullptr;
+    const void * src_tensor = nullptr;
+    const void * src_data = nullptr;
+    int64_t s01 = 0, s02 = 0, s03 = 0;
+    int64_t ne00 = 0, ne0 = 0;
+    int64_t ne1 = 0, ne2 = 0, ne3 = 0;
+    int src1_type = 0;
+    uint32_t sign_mask = 0;
+    int ds_layout = 0;
+    int kind = 0; // 0 = mmq dense, 1 = mmq MoE (MUL_MAT_ID), 2 = mmq-few dense
+    int aux = 0;  // mmq-few için ncg, MoE için J_best (ids_src1 dizilimi J_best'e bağlıdır)
+    const void * ids_tensor = nullptr;
+    const void * ids_data = nullptr;
+    int64_t ne02 = 0;
+    int64_t n_expert_used = 0;
+    int si1 = 0;
+    int sis1 = 0;
+    bool dedup_bcast = false;
+
+    bool operator==(const ggml_cuda_rq_mmq_key & o) const {
+        return generation == o.generation && stream == o.stream &&
+               src_tensor == o.src_tensor && src_data == o.src_data &&
+               s01 == o.s01 && s02 == o.s02 && s03 == o.s03 &&
+               ne00 == o.ne00 && ne0 == o.ne0 &&
+               ne1 == o.ne1 && ne2 == o.ne2 && ne3 == o.ne3 &&
+               src1_type == o.src1_type && sign_mask == o.sign_mask &&
+               ds_layout == o.ds_layout && kind == o.kind && aux == o.aux &&
+               ids_tensor == o.ids_tensor && ids_data == o.ids_data &&
+               ne02 == o.ne02 && n_expert_used == o.n_expert_used &&
+               si1 == o.si1 && sis1 == o.sis1 && dedup_bcast == o.dedup_bcast;
     }
 };
 
@@ -212,29 +274,16 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
-    // RQ6: cache the rotated q8_1 activation across consumers of the same src1
-    // within a single graph_compute call. Buffer is owned by this context.
-    uint64_t rq6_prep_generation = 0;
-    ggml_cuda_rq6_prep_key rq6_prep_key;
-    void * rq6_prep_cache_data = nullptr;
-    size_t rq6_prep_cache_size = 0;
-    // RQ6 MMQ (prefill) activation cache, valid within one graph_compute call.
-    uint64_t rq6_mmq_generation = 0;
-    cudaStream_t rq6_mmq_stream = nullptr;
-    const void * rq6_mmq_src = nullptr;
-    const void * rq6_mmq_src_data = nullptr;
-    int64_t rq6_mmq_s01 = 0, rq6_mmq_s02 = 0, rq6_mmq_s03 = 0;
-    int64_t rq6_mmq_ne00 = 0, rq6_mmq_ne0 = 0;
-    int64_t rq6_mmq_ne1 = 0, rq6_mmq_ne2 = 0, rq6_mmq_ne3 = 0;
-    int rq6_mmq_src1_type = 0;
-    int rq6_mmq_layout = 0;
-    int rq6_mmq_J = 0;
-    int rq6_mmq_fallback = 0;
-    int rq6_mmq_prec = 0;
-    bool rq6_mmq_native_fp4 = false;
-    void * rq6_mmq_cache_data = nullptr;
-    size_t rq6_mmq_cache_size = 0;
-    bool rq6_mmq_cache_valid = false;
+    // Tüm RQ tipleri için generation-keyed MMVQ ve MMQ/mmq-few aktivasyon önbellekleri (lazy alloc).
+    uint64_t rq_act_generation = 0;
+    ggml_cuda_rq_prep_key rq_prep_key;
+    void * rq_prep_cache_data = nullptr;
+    size_t rq_prep_cache_size = 0;
+
+    ggml_cuda_rq_mmq_key rq_mmq_key;
+    void * rq_mmq_cache_data = nullptr;
+    size_t rq_mmq_cache_size = 0;
+    bool rq_mmq_cache_valid = false;
 
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {

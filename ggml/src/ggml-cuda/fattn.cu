@@ -93,7 +93,8 @@ static __global__ void flash_attn_combine_results(
         const int parallel_blocks,
         block_q8_1 * q8_dst,
         const int64_t q8_stride,
-        const uint32_t sign_mask) {
+        const uint32_t sign_mask,
+        const bool need_sum) {
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
@@ -169,35 +170,18 @@ static __global__ void flash_attn_combine_results(
         const int64_t row = (int64_t) sequence * ne01 + col;
         const int64_t hidx = (int64_t) head * D + tid;
         const int64_t ib = row * q8_stride + (hidx >> 5);
-        const uint32_t bits = __float_as_uint(out_val) ^ (((sign_mask >> lane) & 1u) ? 0u : 0x80000000u);
-        float val = __uint_as_float(bits);
-#pragma unroll
-        for (int step = 1; step < 32; step <<= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, val, step);
-            val = (lane & step) ? (other - val) : (other + val);
-        }
-        float amax = fabsf(val);
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        }
-        const float d = amax / 127.0f;
-        const int8_t q = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(val / d);
-        q8_dst[ib].qs[lane] = q;
-        if (lane == 0) {
-            q8_dst[ib].ds = make_half2(d * 0.1767766952966369f, 0.0f);
-        }
+        fattn_write_rq_q8_1(out_val, q8_dst, ib, lane, sign_mask, need_sum);
     }
 }
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks,
-        block_q8_1 * q8_dst, int64_t q8_stride, uint32_t sign_mask) {
-    ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks, q8_dst, q8_stride, sign_mask);
+        block_q8_1 * q8_dst, int64_t q8_stride, uint32_t sign_mask, bool need_sum) {
+    ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks, q8_dst, q8_stride, sign_mask, need_sum);
 }
 
 #define DECL_FATTN_COMBINE(DV) \
-    template void launch_fattn_combine_results<DV>(const ggml_cuda_kernel_launch_params &, const float *, const float2 *, float *, int, block_q8_1 *, int64_t, uint32_t)
+    template void launch_fattn_combine_results<DV>(const ggml_cuda_kernel_launch_params &, const float *, const float2 *, float *, int, block_q8_1 *, int64_t, uint32_t, bool)
 
 DECL_FATTN_COMBINE(40);
 DECL_FATTN_COMBINE(64);

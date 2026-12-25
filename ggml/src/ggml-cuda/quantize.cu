@@ -17,7 +17,7 @@
 struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(mmq_i8x4) == 4);
 
-static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const int cc) {
+mmq_q8_1_ds_layout ggml_cuda_mmq_get_q8_1_ds_layout(const ggml_type type_x, const int cc) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
@@ -56,6 +56,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const i
         case GGML_TYPE_Q5_K:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_RQ6:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -70,6 +71,10 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const i
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+static inline mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const int cc) {
+    return ggml_cuda_mmq_get_q8_1_ds_layout(type_x, cc);
 }
 
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
@@ -678,8 +683,7 @@ static __global__ void quantize_mmq_q8_1(
           o = __shfl_xor_sync(0xFFFFFFFF, v.y, 4); v.y = (threadIdx.x & 4) ? o - v.y : o + v.y;
           o = __shfl_xor_sync(0xFFFFFFFF, v.z, 4); v.z = (threadIdx.x & 4) ? o - v.z : o + v.z;
           o = __shfl_xor_sync(0xFFFFFFFF, v.w, 4); v.w = (threadIdx.x & 4) ? o - v.w : o + v.w; }
-        static constexpr float inv_sqrt32 = 0.1767766952966369f; // 1/sqrt(32)
-        v.x *= inv_sqrt32; v.y *= inv_sqrt32; v.z *= inv_sqrt32; v.w *= inv_sqrt32;
+        // 1/sqrt(32) normalizasyonu aşağıda blok ölçeği d'ye katlanır (4 FMUL tasarrufu, cebirsel özdeş).
     }
     float amax = fabsf(v.x);
     amax = fmaxf(amax, fabsf(v.y));
@@ -692,13 +696,14 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
     }
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
     mmq_i8x4 q;
     q.x = roundf(v.x*d_inv);
     q.y = roundf(v.y*d_inv);
     q.z = roundf(v.z*d_inv);
     q.w = roundf(v.w*d_inv);
-    const float d = 1.0f / d_inv;
+    static constexpr float inv_sqrt32 = 0.1767766952966369f;
+    const float d = amax * (rq4_rotate ? (inv_sqrt32 / 127.0f) : (1.0f / 127.0f));
 
     float sum = 0.0f;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
@@ -824,12 +829,8 @@ static void quantize_mmq_q8_1_cuda(
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
+    // Çekirdek yalnızca tekdüze uint32_t sign_mask bitmaskesini okur; constant bellek yüklemesi gerekmez.
     const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs, rq6_signs) : 0u;
-    if (rq4_rotate) {
-        if (rq3_signs) ggml_cuda_rq3_init_signs();
-        else if (rq2_signs) ggml_cuda_rq2_init_signs();
-        else if (!rq6_signs) ggml_cuda_rq4_init_signs();
-    }
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
@@ -1405,12 +1406,8 @@ void quantize_mmq_few_f16_cuda(
 void quantize_mmq_few_q8_1_cuda(
         const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const bool rq6_signs, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    // Çekirdek yalnızca tekdüze uint32_t sign_mask bitmaskesini okur; constant bellek yüklemesi gerekmez.
     const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs, rq6_signs) : 0u;
-    if (rq4_rotate) {
-        if (rq3_signs) ggml_cuda_rq3_init_signs();
-        else if (rq2_signs) ggml_cuda_rq2_init_signs();
-        else if (!rq6_signs) ggml_cuda_rq4_init_signs();
-    }
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         quantize_mmq_few_q8_1_launch<false>(x_t, vy, ds_layout, nvfp4_order, rq4_rotate, sign_mask, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
     });
@@ -1512,13 +1509,8 @@ static void quantize_scatter_mmq_q8_1_cuda(
         const bool rq4_rotate, const bool rq3_signs, const bool rq2_signs, const bool rq6_signs, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+    // Çekirdek yalnızca tekdüze uint32_t sign_mask bitmaskesini okur; constant bellek yüklemesi gerekmez.
     const uint32_t sign_mask = rq4_rotate ? quantize_rq_sign_mask(rq3_signs, rq2_signs, rq6_signs) : 0u;
-    if (rq4_rotate) {
-        // RQ6 scatter çağrısında gereksiz yere RQ4 işaret tablosu yüklemeyi önle.
-        if (rq3_signs) ggml_cuda_rq3_init_signs();
-        else if (rq2_signs) ggml_cuda_rq2_init_signs();
-        else if (!rq6_signs) ggml_cuda_rq4_init_signs();
-    }
 
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(n_tokens, block_num_y, 1);

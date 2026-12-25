@@ -39,6 +39,10 @@
     +1.0f, +1.0f, -1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f,                \
     +1.0f, -1.0f, -1.0f, -1.0f, +1.0f, +1.0f, +1.0f, -1.0f
 
+static constexpr float ggml_cuda_rq3_signs_golden[32] = {
+    GGML_CUDA_RQ3_SIGNS_GOLDEN,
+};
+
 // TU-local device symbol. `static` => one copy per translation unit. Each TU
 // that includes this header gets its own, initialized to the winner literal.
 static __constant__ float ggml_cuda_rq3_signs_dev[32] = {
@@ -47,15 +51,21 @@ static __constant__ float ggml_cuda_rq3_signs_dev[32] = {
 
 #undef GGML_CUDA_RQ3_SIGNS_GOLDEN
 
-// Idempotent host init: resolve the effective RQ3 mask once via
-// ggml_rq_get_signs() (GGUF/API override > RQ3_SIGNS env > golden literal) and
-// upload it to THIS TU's `ggml_cuda_rq3_signs_dev`. Call from every RQ3 host
-// entry point before the first kernel launch.
+// Tek seferlik host başlatma: etkin RQ3 maskesi golden ile aynıysa gereksiz cudaMemcpyToSymbol atlanır.
 static inline void ggml_cuda_rq3_init_signs() {
     static const bool inited = []() {
         float h[32];
         ggml_rq_get_signs(GGML_TYPE_RQ3, h);
-        cudaMemcpyToSymbol(ggml_cuda_rq3_signs_dev, h, sizeof(h));
+        bool differs = false;
+        for (int i = 0; i < 32; ++i) {
+            if (h[i] != ggml_cuda_rq3_signs_golden[i]) {
+                differs = true;
+                break;
+            }
+        }
+        if (differs) {
+            cudaMemcpyToSymbol(ggml_cuda_rq3_signs_dev, h, sizeof(h));
+        }
         return true;
     }();
     (void) inited;

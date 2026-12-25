@@ -8,6 +8,8 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "mmvq.cuh"
+#include "rq6-prep.cuh"
 
 #include <cstdint>
 
@@ -47,6 +49,49 @@ struct fattn_bias_indexed {
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
+}
+
+// FlashAttention çıktısını yerinde ileri WHT-32 + q8_1 bloğuna dönüştürür (tüm RQ tipleri).
+// need_sum=true iken ds.y = tamsayı qsum (RQ4/RQFP4/RQ3/RQ2), false iken 0.0f (RQ6/RQ8).
+static __device__ __forceinline__ void fattn_write_rq_q8_1(
+        const float out_val, block_q8_1 * __restrict__ q8_dst, const int64_t ib,
+        const int lane, const uint32_t sign_mask, const bool need_sum) {
+    const uint32_t bits = __float_as_uint(out_val) ^ (((sign_mask >> lane) & 1u) ? 0u : 0x80000000u);
+    float val = __uint_as_float(bits);
+#pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, val, step);
+        val = (lane & step) ? (other - val) : (other + val);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(val))));
+#else
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+#endif
+    const float inv_d = (amax == 0.0f) ? 0.0f : (127.0f / amax);
+    const int8_t q = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(val * inv_d);
+    q8_dst[ib].qs[lane] = q;
+    float qsum = 0.0f;
+    if (need_sum) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        qsum = (float) (int) __reduce_add_sync(0xffffffffu, (unsigned) (int) q);
+#else
+        int s = (int) q;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        }
+        qsum = (float) s;
+#endif
+    }
+    if (lane == 0) {
+        static constexpr float inv_sqrt32 = 0.1767766952966369f;
+        q8_dst[ib].ds = make_half2(amax * (inv_sqrt32 / 127.0f), qsum);
+    }
 }
 
 using fattn_kernel_t = void (*)(
@@ -558,7 +603,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         const int blocks_per_tile,
         const uint3 fd_iter_j_z_ne12,
         const uint3 fd_iter_j_z,
-        const uint3 fd_iter_j) {
+        const uint3 fd_iter_j,
+        block_q8_1 * q8_dst = nullptr,
+        const int64_t q8_stride = 0,
+        const uint32_t sign_mask = 0,
+        const bool need_sum = false) {
     constexpr int ncols = ncols1*ncols2;
     ggml_cuda_pdl_lc();
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
@@ -626,7 +675,15 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = fattn_normalize(dst_val, rowsum);
+    const float out_val = fattn_normalize(dst_val, rowsum);
+    *dst = out_val;
+    if (q8_dst != nullptr) {
+        const int lane = tid & 31;
+        const int64_t row  = (int64_t) sequence * ne01 + (jt*ncols1 + j);
+        const int64_t hidx = (int64_t) (zt_Q + c) * D + tid;
+        const int64_t ib   = row * q8_stride + (hidx >> 5);
+        fattn_write_rq_q8_1(out_val, q8_dst, ib, lane, sign_mask, need_sum);
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -745,7 +802,7 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks,
-        block_q8_1 * q8_dst, int64_t q8_stride, uint32_t sign_mask);
+        block_q8_1 * q8_dst, int64_t q8_stride, uint32_t sign_mask, bool need_sum);
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -1093,38 +1150,58 @@ void launch_fattn(
     block_q8_1 * q8_dst = nullptr;
     int64_t q8_stride = 0;
     uint32_t q8_sign_mask = 0;
+    bool q8_need_sum = false;
     ggml_tensor * q8_scratch = nullptr;
     int64_t q8_nrows = 0;
-    if (!stream_k && parallel_blocks > 1 && ctx.curr_stream_no == 0 && DV % 32 == 0 &&
-            KQV->type == GGML_TYPE_F32 && KQV->extra != nullptr) {
-        ggml_tensor * scratch = (ggml_tensor *) KQV->extra;
-        const int64_t hidden = KQV->ne[0]*KQV->ne[1];
-        const int64_t nrows = KQV->ne[2]*KQV->ne[3];
-        const int64_t stride = GGML_PAD(hidden, MATRIX_ROW_PADDING)/QK8_1;
-        if (scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == KQV &&
-                (size_t) nrows * stride * sizeof(block_q8_1) <= ggml_nbytes(scratch)) {
-            q8_scratch = scratch;
-            q8_dst = (block_q8_1 *) scratch->data;
-            q8_stride = stride;
-            q8_nrows = nrows;
-            q8_sign_mask = []() {
-                static const uint32_t mask = []() {
-                    uint32_t m = 0;
-                    float h[32];
-                    if (ggml_rq_get_signs(GGML_TYPE_RQ6, h)) {
-                        for (int i = 0; i < 32; ++i) {
-                            if (h[i] >= 0.0f) m |= (1u << i);
-                        }
-                    }
-                    return m;
-                }();
-                return mask;
-            }();
+    const bool sk_uniform_fixup = stream_k && ((int) blocks_num.x % ntiles_dst == 0 && (int) blocks_num.x > ntiles_dst);
+    const bool combine_fixup    = !stream_k && parallel_blocks > 1;
+    if ((sk_uniform_fixup || combine_fixup) && ctx.curr_stream_no == 0 && DV % 32 == 0 && KQV->type == GGML_TYPE_F32) {
+        ggml_tensor * scratch = ggml_cuda_convert_scratch(KQV);
+        if (scratch != nullptr) {
+            const int sc_rot = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_ROT_MODE);
+            const int64_t hidden = KQV->ne[0]*KQV->ne[1];
+            const int64_t nrows  = KQV->ne[2]*KQV->ne[3];
+            const int64_t stride = hidden / QK8_1;
+            if (sc_rot != GGML_CUDA_CONVERT_ROT_NONE && nrows > 0 && nrows <= MMVQ_MAX_BATCH_SIZE &&
+                    hidden % MATRIX_ROW_PADDING == 0 &&
+                    (size_t) nrows * stride * sizeof(block_q8_1) <= ggml_nbytes(scratch)) {
+                switch (sc_rot) {
+                    case GGML_CUDA_CONVERT_ROT_RQ6:
+                        q8_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ6);
+                        q8_need_sum  = false;
+                        break;
+                    case GGML_CUDA_CONVERT_ROT_RQ8_NOSUM:
+                        q8_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ8);
+                        q8_need_sum  = false;
+                        break;
+                    case GGML_CUDA_CONVERT_ROT_RQ4_SUM:
+                        q8_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ4);
+                        q8_need_sum  = true;
+                        break;
+                    case GGML_CUDA_CONVERT_ROT_RQ3_SUM:
+                        q8_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ3);
+                        q8_need_sum  = true;
+                        break;
+                    case GGML_CUDA_CONVERT_ROT_RQ2_SUM:
+                        q8_sign_mask = ggml_cuda_rq_get_sign_mask(GGML_TYPE_RQ2);
+                        q8_need_sum  = true;
+                        break;
+                    default:
+                        scratch = nullptr;
+                        break;
+                }
+                if (scratch != nullptr) {
+                    q8_scratch = scratch;
+                    q8_dst     = (block_q8_1 *) scratch->data;
+                    q8_stride  = stride;
+                    q8_nrows   = nrows;
+                }
+            }
         }
     }
 
     if (stream_k) {
-        if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
+        if (sk_uniform_fixup) {
             // Optimized fixup: nblocks_stream_k is a multiple of ntiles_dst, launch one block per tile.
             const int nblocks_sk  = (int)blocks_num.x;
             const int bpt         = nblocks_sk / ntiles_dst;
@@ -1140,7 +1217,11 @@ void launch_fattn(
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
                 (float *) KQV->data, dst_tmp_meta.ptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
-                 gqa_ratio, bpt, fd0, fd1, fd2);
+                 gqa_ratio, bpt, fd0, fd1, fd2,
+                 q8_dst, q8_stride, q8_sign_mask, q8_need_sum);
+            if (q8_scratch != nullptr) {
+                ctx.convert_scratch_set(q8_scratch, q8_nrows, GGML_TYPE_Q8_1);
+            }
         } else if (ntiles_dst % blocks_num.x != 0) {
             // General fixup for the cases where nblocks_stream_k < ntiles_dst.
             const int total_work = ntiles_KV * ntiles_dst;
@@ -1159,7 +1240,7 @@ void launch_fattn(
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
-    } else if (parallel_blocks > 1) {
+    } else if (combine_fixup) {
         const dim3 block_dim_combine(DV, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
@@ -1167,7 +1248,7 @@ void launch_fattn(
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         launch_fattn_combine_results<DV>(launch_params,
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
-            q8_dst, q8_stride, q8_sign_mask);
+            q8_dst, q8_stride, q8_sign_mask, q8_need_sum);
         if (q8_scratch != nullptr) {
             ctx.convert_scratch_set(q8_scratch, q8_nrows, GGML_TYPE_Q8_1);
         }

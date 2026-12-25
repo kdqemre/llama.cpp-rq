@@ -23,8 +23,8 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const ggml_tensor * may_alias    = nullptr,
                                           const bool          check_inputs = false);
 
-// whether a mat-vec node can use the fused MMVQ path
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+// whether a mat-vec node can use the fused MMVQ path (bias_only=true: yalnızca MUL_MAT+ADD epilogu)
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool bias_only = false);
 
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
@@ -36,4 +36,5 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
-const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type,
+                                      int expected_rot_mode = GGML_CUDA_CONVERT_ROT_NONE);
