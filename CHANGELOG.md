@@ -2,6 +2,29 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.6.3] - 2026-12-25
+
+### Fixed
+
+- **`RQ8` `mmq-few` dispatch guard (`mmq-few.cu`):** Added missing `GGML_TYPE_RQ8` exemption in `ggml_cuda_should_use_mmq_few` (`min_ncols = 9`, preserving fused `n <= 8` MMVQ while enabling `n = 9..24` dense and MoE `MUL_MAT_ID` `mmq-few`).
+
+### Changed
+
+- **CUDA MMVQ & `mmq-few` micro-kernels (`vecdotq.cuh`, `mmq-few.cu`):**
+  - Added zero-carry `IMAD/LOP3` 2/3-bit unpack helpers (`rq2_unpack4_u32`, `rq3_unpack4_i32`), 5-op `__byte_perm` `rqfp4_expand_nibbles`, and 16B-header `rq_unpack_scale_min_hdr`.
+  - Optimized `vec_dot_nvfp4_q8_1<true>` (`RQFP4`: 8B-aligned `2×LDG.64`, single `int32 sumi`, single scale/activation load; `REG: 54→43` for `ncols=1`), `vec_dot_rq4_q8_1_rot` (Option A `LDG.128` + single `ds_act`; Option B dual-nibble rejected via ablation), `vec_dot_rq3_q8_1_rot`, `vec_dot_rq3p16_q8_1_rot`, and `vec_dot_rq2_q8_1_rot`.
+- **MMQ tile loaders & Phase 2 double-buffered `cp.async` (`mmq-load-tiles.cuh`, `mmq.cuh`, `mmq-config.cuh`):**
+  - Zero-stack-spill register bitwise scale unpack + FP16-magic `STS.128` for `Q4_K`/`RQ4`/`RQ3`/`RQ2` (`STACK: 16→0` across all 27 `type12` MMQ kernels; fused `J=128` `REG: 255→226`, `STACK: 72→0`).
+  - Vectorized, bank-conflict-free MMA tile loaders: `Q4_K`/`RQ4` 4-row/warp `LDG.128 + 2×STS.128`; `RQ3`/`RQ2` linear 16-lane `STS.128`; `RQFP4` 32-lane `STS.64` + `Q8_1` SRAM layout (`-4 KiB` SMEM/CTA); `RQ3P16` bit-exact `__vminu4/__vmaxu4` `amax_s` + 8-entry `__byte_perm` LUT + `STS.128`.
+  - Phase 2 double-buffered `tile_y[2]` `cp_async_cg_16` on Ampere+ MMA overlapping Half-0 with `load_tiles(x)` and Half-1 with `vec_dot(0)` (`4→3` `__syncthreads()` per K-step, 0 extra VRAM).
+- **MoE `MUL_MAT_ID` `mmq-few` (`9 <= n <= 24`, `quantize.{cuh,cu}`, `mmq-few.cu`):**
+  - Enabled MoE `MUL_MAT_ID` `mmq-few` (e.g., `ffn_down_exps`, `ksplit=false`, 64 rows/block) for all 7 native RQ types with warp-uniform WHT-32 + `inv_sqrt32` scale folding in both hash and bitmask quantizer kernels.
+
+### Validation
+
+- `ctest -R 'test-rq|test-quantize-fns'`: **10/10 PASS**; `test-rq-sync-cuda` expanded to **106/106 PASS** (both fusion ON and OFF, adding MoE `MUL_MAT_ID` `mmq-few` `k=512/2048`, `n=9/16/24`, `id=-1` skipped-slot zeroing, and `nentries=1280` non-hash bitmask coverage).
+- Verified with real-prompt A-B-B-A `llama-completion`, full KLD/PPL, and 19-prompt + anti-garbage (`ag_fail = 0`) across 14 small models (`Qwen3.5-0.8B` & `SmolLM3-3B` × all 7 RQ types: 14/14 bit-exact `b512` KLD; `SmolLM3-3B` GPU decode `RQ2 +12.7%`, `RQ3 +11.4%`, `RQ3P16 +9.6%`, `RQFP4 +4.7%`, `RQ4 +3.4%`, prefill `RQ2 +10.4%`, `RQ3 +5.7%`, `RQ6 +3.5%`, `RQ4 +3.4%`) and `Qwen4-35B-A3B` MoE (`RQ4_K_L`, 0.00 MiB VRAM parity, bit-exact `b512` KLD, improved `b8/b16` KLD, GPU `-b 16` `+3.87%` pp / `+2.53%` tg, hybrid `m20` `-b 16` `+2.65%` pp, GPU long prompt `+7.40%` pp).
+
 ## [rq-v1.6.2] - 2026-12-25
 
 ### Fixed
