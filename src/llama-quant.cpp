@@ -1107,7 +1107,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         return interrupted;
     };
 
-    // Quantization types
+    // Nicemleme tipleri (standart K/IQ/legacy + RQ ailesi)
     static constexpr ggml_type quant_types[] = {
         GGML_TYPE_IQ1_S,
         GGML_TYPE_IQ1_M,
@@ -1128,14 +1128,21 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_Q5_K,
         GGML_TYPE_Q6_K,
         GGML_TYPE_Q8_0,
+        GGML_TYPE_RQ2,
+        GGML_TYPE_RQ3,
+        GGML_TYPE_RQ3P16,
+        GGML_TYPE_RQ4,
+        GGML_TYPE_RQFP4,
+        GGML_TYPE_RQ6,
+        GGML_TYPE_RQ8,
         GGML_TYPE_F16,
         GGML_TYPE_BF16,
     };
 
     static constexpr double TBT_EPSILON = 1e-12;
     static constexpr double TBT_INFINITY = std::numeric_limits<double>::infinity();
-    static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632;    // "BPW-V2"
-    static constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5631;  // "DKL-V1"
+    static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5633;    // "BPW-V3" (RQ adayları eklendi)
+    static constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5632;  // "DKL-V2" (RQ adayları eklendi)
     static constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
     static constexpr float ffn_down_boost = 6.0f;
     static constexpr float output_boost = 3.0f;
@@ -2316,6 +2323,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             tc.min_bpw = tn->second.min_bpw;
             tc.max_bpw = tn->second.max_bpw;
             tc.n_elements = tn->second.n_elements ? tn->second.n_elements : (size_t)ggml_nelements(tensor);
+            // probed checkpoints hold candidates before pruning
+            if (probed) {
+                tc.evaluations = tn->second.candidates;
+            }
             // remove ignored types
             if (qs.has_ignored_types) {
                 tc.candidates.erase(std::remove_if(tc.candidates.begin(), tc.candidates.end(),
@@ -2339,9 +2350,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 tc.choice = 0;
             }
 
-            // probed checkpoints hold candidates before pruning
             if (probed) {
-                tc.evaluations = tc.candidates;
                 simplify_pareto(tc.candidates);
                 tc.choice = 0;
                 tc.min_bpw = tc.candidates.front().bpw;
@@ -2593,6 +2602,15 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             valid_types.push_back(compat);
             max_row_sz = std::max(max_row_sz, ggml_row_size(compat, n_per_row));
         }
+        // --dkl-probe kalibrasyon referansı (Q2_K / Q4_0) --target-exclude ile dışlanmış olsa bile
+        // yalnızca ölçek hesabı için evaluations içine eklenir, candidates listesine alınmaz.
+        if (probed) {
+            const ggml_type pt = make_compatible(tensor, GGML_TYPE_Q2_K);
+            if (qs.ignored_types[pt] && is_compatible(tensor, pt)) {
+                valid_types.push_back(pt);
+                max_row_sz = std::max(max_row_sz, ggml_row_size(pt, n_per_row));
+            }
+        }
 
         std::sort(valid_types.begin(), valid_types.end());
         valid_types.erase(std::unique(valid_types.begin(), valid_types.end()), valid_types.end());
@@ -2656,6 +2674,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         for (const auto & ev : evaluations) {
             if (ev.bytes == 0) { continue; }
+            ch.evaluations.push_back(ev);
+            if (qs.has_ignored_types && qs.ignored_types[ev.type]) { continue; }
             ch.candidates.push_back(ev);
         }
 
@@ -2672,7 +2692,6 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             ch.candidates.push_back(fb);
         }
 
-        ch.evaluations = ch.candidates;
         simplify_pareto(ch.candidates);
         ch.choice = 0;
         ch.min_bpw = ch.candidates.front().bpw;
@@ -2848,9 +2867,15 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             for (auto & tn : all_tensors) {
                 const auto it = probe_scale.find(ggml_get_name(tn.w->tensor));
                 if (it == probe_scale.end()) { continue; }
-                tn.candidates = tn.evaluations;
-                for (auto & c : tn.candidates) { c.error *= it->second; }
-                simplify_pareto(tn.candidates);
+                tn.candidates.clear();
+                for (auto c : tn.evaluations) {
+                    if (qs.has_ignored_types && qs.ignored_types[c.type]) { continue; }
+                    c.error *= it->second;
+                    tn.candidates.push_back(c);
+                }
+                if (!tn.candidates.empty()) {
+                    simplify_pareto(tn.candidates);
+                }
                 tn.choice = 0;
             }
 
@@ -3280,7 +3305,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             }
 
             if (!outlier.empty()) {
-                // nominal-bpw tie break: K-quants first, then IQ, then legacy
+                // nominal-bpw tie break: K-quants & RQ first, then IQ, then legacy
                 auto family_rank = [&](const ggml_type gt) {
                     switch (gt) {
                         case GGML_TYPE_Q2_K:
@@ -3288,6 +3313,13 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                         case GGML_TYPE_Q4_K:
                         case GGML_TYPE_Q5_K:
                         case GGML_TYPE_Q6_K:
+                        case GGML_TYPE_RQ2:
+                        case GGML_TYPE_RQ3:
+                        case GGML_TYPE_RQ3P16:
+                        case GGML_TYPE_RQ4:
+                        case GGML_TYPE_RQFP4:
+                        case GGML_TYPE_RQ6:
+                        case GGML_TYPE_RQ8:
                             return 0;
                         default:
                             return is_iq(gt) ? 1 : 2;
@@ -3819,49 +3851,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
-    // Bake the effective RQ sign masks into the output so decode does not depend
-    // on the environment of the quantize process. Legacy GGUFs without these KVs
-    // keep the env/default behavior.
-    {
-        static const struct { const char * key; enum ggml_type type; int slot; } rq_sign_kvs[] = {
-            { "rq.signs.rq2", GGML_TYPE_RQ2, 0 },
-            { "rq.signs.rq3", GGML_TYPE_RQ3, 1 },
-            { "rq.signs.rq4", GGML_TYPE_RQ4, 2 },
-            { "rq.signs.rq6", GGML_TYPE_RQ6, 3 },
-        };
-        bool used[4] = { false, false, false, false };
-        for (const auto & tm : metadata) {
-            switch (tm.target_type) {
-                case GGML_TYPE_RQ2:   used[0] = true; break;
-                case GGML_TYPE_RQ3:
-                case GGML_TYPE_RQ3P16: used[1] = true; break;
-                case GGML_TYPE_RQ4:
-                case GGML_TYPE_RQFP4:
-                case GGML_TYPE_RQ8:   used[2] = true; break;
-                case GGML_TYPE_RQ6:   used[3] = true; break;
-                default: break;
-            }
-        }
-        bool any_rq = false;
-        for (const auto & kv : rq_sign_kvs) {
-            if (!used[kv.slot]) {
-                continue;
-            }
-            any_rq = true;
-            float signs[32];
-            ggml_rq_get_signs(kv.type, signs);
-            char pattern[33];
-            for (int i = 0; i < 32; ++i) {
-                pattern[i] = signs[i] > 0 ? '+' : '-';
-            }
-            pattern[32] = ' ';
-            gguf_set_val_str(ctx_outs[0].get(), kv.key, pattern);
-        }
-        if (params->imatrix && any_rq) {
-            LLAMA_LOG_WARN("%s: importance matrix is ignored for RQ2/RQ3/RQ4/RQFP4/RQ6 tensors (no rotated-domain weighting)\n", __func__);
-        }
-    }
-
     // Set split info if needed
     if (n_split > 1) {
         for (size_t i = 0; i < ctx_outs.size(); ++i) {
@@ -3972,6 +3961,48 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
         } else {
             throw std::runtime_error(format("--target-bpw/--target-size require an imatrix but none was provided\n"));
+        }
+    }
+
+    // Etkin RQ işaret maskelerini GGUF üstverisine yaz; target_bpw_type() sonrasında çalıştığı için
+    // hem standart presetler hem --target-bpw/--target-size ile seçilen tüm RQ tensörlerini kapsar.
+    {
+        static const struct { const char * key; enum ggml_type type; int slot; } rq_sign_kvs[] = {
+            { "rq.signs.rq2", GGML_TYPE_RQ2, 0 },
+            { "rq.signs.rq3", GGML_TYPE_RQ3, 1 },
+            { "rq.signs.rq4", GGML_TYPE_RQ4, 2 },
+            { "rq.signs.rq6", GGML_TYPE_RQ6, 3 },
+        };
+        bool used[4] = { false, false, false, false };
+        for (const auto & tm : metadata) {
+            switch (tm.target_type) {
+                case GGML_TYPE_RQ2:   used[0] = true; break;
+                case GGML_TYPE_RQ3:
+                case GGML_TYPE_RQ3P16: used[1] = true; break;
+                case GGML_TYPE_RQ4:
+                case GGML_TYPE_RQFP4:
+                case GGML_TYPE_RQ8:   used[2] = true; break;
+                case GGML_TYPE_RQ6:   used[3] = true; break;
+                default: break;
+            }
+        }
+        bool any_rq = false;
+        for (const auto & kv : rq_sign_kvs) {
+            if (!used[kv.slot]) {
+                continue;
+            }
+            any_rq = true;
+            float signs[32];
+            ggml_rq_get_signs(kv.type, signs);
+            char pattern[33];
+            for (int i = 0; i < 32; ++i) {
+                pattern[i] = signs[i] > 0 ? '+' : '-';
+            }
+            pattern[32] = '\0';
+            gguf_set_val_str(ctx_outs[0].get(), kv.key, pattern);
+        }
+        if (params->imatrix && any_rq) {
+            LLAMA_LOG_WARN("%s: importance matrix is ignored for RQ2/RQ3/RQ4/RQFP4/RQ6 tensors (no rotated-domain weighting)\n", __func__);
         }
     }
 
