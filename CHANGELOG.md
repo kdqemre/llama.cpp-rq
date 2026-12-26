@@ -2,6 +2,32 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.6.4] - 2026-12-26
+
+### Changed
+
+- **Compact per-type `CPU_REPACK` tile layouts (`rq-repack.h`, `rq-repack-pack.cpp`):**
+  - Replaced the shared 1184 B `block_rq234x8` tile with 32 B-aligned compact per-type structs: `block_rq2x8` (**672 B, `-43.2%`**), `block_rq3x8` (**928 B, `-21.6%`**), `block_rq3p16x8` (**1056 B, `-19.5%`** vs 1312 B), `block_rq4x8` (1184 B dual-chunk `qnib32`), and `block_rqfp4x8` (320 B `qnib32`).
+  - Precomputed `act32::bsum_half[2]` and `act32::bsum_full` in-place (preserving 88 B block size).
+- **Zero-hot-spill AVX2/VNNI `CPU_REPACK` kernels & zero-copy MoE `gemm_ptrs` (`rq-repack-kernels.cpp`):**
+  - Rewrote AVX2/AVX-VNNI kernels for all 5 compact layouts (`rq_kernel_avx2_tile<K, M>`) plus 16-row 2-tile `M=1` decode (`rq_kernel_avx2_m1_x2<K>`), moving `d`/`dmin` loads to epilogue (**`0` YMM spills inside all `vpdpbusd` hot loops** across `M=1..4`), with `Y_BLOCK=64` L1/L2 blocking, `_mm_prefetch`, and zero-copy pointer-array `gemm_ptrs` (eliminating `act4`/`out4` `memcpy` in MoE `MUL_MAT_ID`).
+  - Preserved exact original FP32 `add/mul/sub` epilogue arithmetic for **0-ULP bit-exact parity** with `rq-v1.6.3`.
+- **Fused register-only AVX2 WHT-32 & lock-free `act32` activation cache (`rq-repack-pack.cpp`, `repack.cpp`, `quants.c`, `ggml-cpu.cpp`):**
+  - Added zero-stack-bounce AVX2 WHT-32 quantizers for `act32` (`quantize_act32_block_fused_avx2`), `RQ8` (`quantize_row_q8_0_rot`), and register-resident dynamic signs for `RQ6` (`quantize_row_q8_K_rq6_rot`, plus 3× `_mm_hadd_epi16` `bsums` reduction).
+  - Added generation-keyed thread-local `g_rq_act32_cache` (4 MiB/thread cap; also bumped in `ggml_backend_cpu_graph_plan_compute`) and 8-block-aligned (`704 B = 11×64 B` cache lines, zero false-sharing, P-core-first) parallel decode activation quantization.
+- **Hybrid P/E-core 2D dynamic work-stealing (`repack.cpp`, `tiled.cpp`, `tiled.h`, `ggml-cpu.c`):**
+  - Enabled unconditional 2D dynamic `(cur_a, ir1, row_start, row_count, m_eff)` work-stealing for all `is_rq_repack` `MUL_MAT_ID` calls (including decode `ne12 == 1`), `min_chunk_size >= 16` (`2*NB_COLS`) on `MUL_MAT` so 2-tile decode fires on small matrices too, and per-expert atomic dynamic work-stealing in `RQ6` MoE prefill (`tiled.cpp`).
+- **Bit-exact `Q8_0`/`RQ8` AVX2+VNNI `4×1` & `2×4` micro-kernels (`quants.h`, `arch/x86/quants.c`, `ggml-cpu.c`):**
+  - Integrated zero-spill `ggml_vec_dot_q8_0_q8_0_4x1` and `2x4` into dynamic-chunk `mul_mat_one_chunk` and `mul_mat_id_one_chunk`.
+
+### Validation
+
+- `ctest -R 'test-rq|test-quantize-fns'`: **10/10 PASS** (including new `test_step6_cache_and_2d_dynamic` verifying 2-pass stale-cache protection and 16-thread 2D dynamic MoE `id=-1` handling).
+- Verified with real-prompt A-B-B-A `llama-completion`, full KLD/PPL, and 19-prompt + anti-garbage (`ag_fail = 0`) across **15 models** (`Qwen3.5-0.8B` & `SmolLM3-3B` × all 7 RQ types + `Qwen4-35B-A3B` MoE `RQ4_K_L`, GPU-only & half-GPU/half-CPU+RAM, MTP OFF):
+  - **Quality:** **15/15 models `+0.000000` dKLD (0-ULP bit-exact)**, `ag_fail = 0`, 100% `exact_text_match = 1`.
+  - **`CPU_REPACK` RAM:** `RQ2` `-40%..-42%`, `RQ3`/`RQ3P16` `-6.4%..-7.7%` (`-21.6%/-19.5%` on RQ3 tensors), `RQ4`/`RQFP4` `0.0%`.
+  - **Hybrid real-prompt speed:** `SmolLM3-3B` `RQ4 +34.2% pp / +4.0% tg`, `RQ2 +23.0% / +16.8%`, `RQ3P16 +22.1% / +11.9%`, `RQ3 +21.8% / +10.8%`, `RQFP4 +21.0% / +3.5%`; `Qwen3.5-0.8B` `RQ4 +16.6% / +7.0%`, `RQ3 +20.2% / +9.2%`, `RQ3P16 +7.9% / +34.3%`, `RQ2 +14.6% / +13.6%`; `Qwen4-35B-A3B` (`--n-cpu-moe 20`, 3×ABBA) long **`+17.50% pp / +9.98% tg`**, short med **`+3.01% pp / +8.55% tg`**, `-b 16` **`+15.41% pp / +9.18% tg`**, GPU-only **`+8.82% pp / +7.10% tg`**.
+
 ## [rq-v1.6.3] - 2026-12-25
 
 ### Fixed

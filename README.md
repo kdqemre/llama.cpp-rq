@@ -4,7 +4,7 @@
 
 [![License: MITNCS-1.0](https://img.shields.io/badge/license-MITNCS--1.0-orange.svg)](LICENSE)
 
-**Latest tag:** [`rq-v1.6.3`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.6.3) · **Upstream llama.cpp base:** `055a5ff6d`
+**Latest tag:** [`rq-v1.6.4`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.6.4) · **Upstream llama.cpp base:** `055a5ff6d`
 
 Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, **`RQ6`**, `RQFP4`, native `RQ8`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
@@ -51,7 +51,7 @@ cmake --build build-cpu --config Release -j \
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.6.3 (upstream base 055a5ff6d)
+# rq-version: rq-v1.6.4 (upstream base 055a5ff6d)
 ```
 
 ## Quantize and run
