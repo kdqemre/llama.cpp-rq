@@ -644,6 +644,18 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
             cb(cur, "ffn_out", il);
         } else {
             // MoE branch
+            ggml_tensor * ffn_shexp = nullptr;
+            auto build_shexp = [&]() -> ggml_tensor * {
+                ggml_tensor * s =
+                    build_ffn(cur,
+                        model.layers[il].ffn_up_shexp, NULL,
+                        model.layers[il].ffn_gate_shexp, NULL,
+                        model.layers[il].ffn_down_shexp, NULL,
+                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(s, "ffn_shexp", il);
+                return s;
+            };
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
                 model.layers[il].ffn_up_exps,
@@ -656,19 +668,12 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il,
                 nullptr,
-                model.layers[il].ffn_gate_up_exps);
+                model.layers[il].ffn_gate_up_exps,
+                nullptr, nullptr, 1e-5f,
+                &ffn_shexp, build_shexp);
             cb(moe_out, "ffn_moe_out", il);
 
-            // FFN shared expert
             {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL,
-                        model.layers[il].ffn_down_shexp, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
-
                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
                 cb(cur, "ffn_out", il);
             }

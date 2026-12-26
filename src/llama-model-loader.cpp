@@ -1522,7 +1522,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
             }
             if (use_mmap) {
-                buft = fallback ? fallback : ggml_backend_dev_buffer_type(cpu_dev);
+                // LLAMA_RQ_KEEP_HOST=1 (--moe-cache-mib) ile CPU_REPACK yerine ham CPU tamponu seç;
+                // aksi halde llama_moe_cache tüm CPU_REPACK katmanlarını reddeder.
+                buft = (fallback && !rq_keep_host) ? fallback : ggml_backend_dev_buffer_type(cpu_dev);
             } else if (fallback && fallback != ggml_backend_dev_buffer_type(cpu_dev)) {
                 // Yalnızca gerçek bir ekstra tampon (CPU_REPACK) bulunduğunda CUDA_Host yerine ona geç.
                 buft = fallback;

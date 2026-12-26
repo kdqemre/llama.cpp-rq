@@ -2412,7 +2412,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor ** shexp_out,
+         const std::function<ggml_tensor *()> & build_shexp) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2432,7 +2434,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        shexp_out,
+        build_shexp
     );
 }
 
@@ -2459,7 +2463,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor ** shexp_out,
+         const std::function<ggml_tensor *()> & build_shexp) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2627,6 +2633,68 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+
+    // Gerçek GPU Shared Expert || CPU Routed Expert eşzamanlı yürütmesi:
+    // Yönlendirmeli uzmanlar CPU'da (özellikle CPU_REPACK) çalışacak ve MoE önbelleği kapalıysa,
+    // Shared Expert alt-grafiğini router sonrasına / routed öncesine koyup ilk compute düğümünü
+    // GGML_TENSOR_FLAG_SPLIT_BEFORE ile işaretle. Böylece ggml_backend_sched_prefetch_inputs
+    // cur + selected_experts + weights D2H kopyalarını Shared Expert'ten ÖNCE kuyruklar ve
+    // GPU Shared Expert'i yürütürken CPU yönlendirmeli uzmanları eşzamanlı hesaplar.
+    bool shexp_built_early = false;
+    if (build_shexp && shexp_out) {
+        *shexp_out = nullptr;
+        auto weight_on_cpu_for_overlap = [&](const ggml_tensor * w) -> bool {
+            if (!w || !w->buffer || !sched || !backend_cpu) {
+                return false;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
+            const int n_be = ggml_backend_sched_get_n_backends(sched);
+            ggml_backend_t matched = nullptr;
+            for (int bi = 0; bi < n_be; ++bi) {
+                ggml_backend_t bk = ggml_backend_sched_get_backend(sched, bi);
+                if (ggml_backend_supports_buft(bk, buft)) {
+                    matched = bk;
+                    break;
+                }
+            }
+            if (matched != backend_cpu) {
+                return false;
+            }
+            if (cparams.op_offload && ggml_backend_buffer_is_host(w->buffer) && n_tokens >= 32) {
+                return false;
+            }
+            return true;
+        };
+
+        const ggml_tensor * first_exp = gate_up_exps ? gate_up_exps : up_exps;
+        const bool routed_on_cpu =
+            !weight_before_ffn &&
+            cache.slots == nullptr &&
+            sched != nullptr &&
+            backend_cpu != nullptr &&
+            ggml_backend_sched_get_n_backends(sched) > 1 &&
+            weight_on_cpu_for_overlap(first_exp) &&
+            weight_on_cpu_for_overlap(down_exps);
+
+        if (routed_on_cpu) {
+            const int n_before = ggml_graph_n_nodes(gf);
+            ggml_tensor * shexp = build_shexp();
+            if (shexp) {
+                ggml_build_forward_expand(gf, shexp);
+                const int n_after = ggml_graph_n_nodes(gf);
+                for (int k = n_before; k < n_after; ++k) {
+                    ggml_tensor * n = ggml_graph_node(gf, k);
+                    if (n->op != GGML_OP_VIEW && n->op != GGML_OP_RESHAPE &&
+                        n->op != GGML_OP_PERMUTE && n->op != GGML_OP_TRANSPOSE) {
+                        n->flags |= GGML_TENSOR_FLAG_SPLIT_BEFORE;
+                        break;
+                    }
+                }
+                *shexp_out = shexp;
+                shexp_built_early = true;
+            }
+        }
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2914,6 +2982,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     cb(moe_out, "ffn_moe_out", il);
+
+    // Tam GPU katmanlarında (routed_on_cpu == false) Shared Expert orijinal sırada üretilir (0 ek split).
+    if (build_shexp && shexp_out && !shexp_built_early) {
+        *shexp_out = build_shexp();
+    }
 
     return moe_out;
 }

@@ -809,3 +809,60 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
 }
 
 } // namespace rq_repack
+
+// C köprüsü: non-repack RQ4 CPU yolu (llama_moe_cache host miss / --no-repack / mmap) için
+// saf FP32 AVX2 WHT-32 aktivasyon döndürmesi (0 nicemleme hatası, 0 yığın geçişi).
+extern "C" void ggml_rq4_rotate_f32_row(const float * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % 32 == 0);
+    float signs[32];
+    rq_repack::get_effective_signs(GGML_TYPE_RQ4, signs);
+    const int64_t nb = k / 32;
+#if defined(__AVX2__)
+    const __m256 s0    = _mm256_loadu_ps(signs +  0);
+    const __m256 s1    = _mm256_loadu_ps(signs +  8);
+    const __m256 s2    = _mm256_loadu_ps(signs + 16);
+    const __m256 s3    = _mm256_loadu_ps(signs + 24);
+    const __m256 vnorm = _mm256_set1_ps(1.0f / sqrtf(32.0f));
+    auto wht8 = [](__m256 v) -> __m256 {
+        __m256 s = _mm256_permute_ps(v, 0xB1);
+        v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xAA);
+        s = _mm256_permute_ps(v, 0x4E);
+        v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xCC);
+        s = _mm256_permute2f128_ps(v, v, 0x01);
+        v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xF0);
+        return v;
+    };
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * 32;
+        float *       yb = y + ib * 32;
+        __m256 v0 = wht8(_mm256_mul_ps(_mm256_loadu_ps(xb +  0), s0));
+        __m256 v1 = wht8(_mm256_mul_ps(_mm256_loadu_ps(xb +  8), s1));
+        __m256 v2 = wht8(_mm256_mul_ps(_mm256_loadu_ps(xb + 16), s2));
+        __m256 v3 = wht8(_mm256_mul_ps(_mm256_loadu_ps(xb + 24), s3));
+        const __m256 w0 = _mm256_add_ps(v0, v1);
+        const __m256 w1 = _mm256_sub_ps(v0, v1);
+        const __m256 w2 = _mm256_add_ps(v2, v3);
+        const __m256 w3 = _mm256_sub_ps(v2, v3);
+        _mm256_storeu_ps(yb +  0, _mm256_mul_ps(_mm256_add_ps(w0, w2), vnorm));
+        _mm256_storeu_ps(yb +  8, _mm256_mul_ps(_mm256_add_ps(w1, w3), vnorm));
+        _mm256_storeu_ps(yb + 16, _mm256_mul_ps(_mm256_sub_ps(w0, w2), vnorm));
+        _mm256_storeu_ps(yb + 24, _mm256_mul_ps(_mm256_sub_ps(w1, w3), vnorm));
+    }
+#else
+    const float nrm = 1.0f / sqrtf(32.0f);
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * 32;
+        float *       yb = y + ib * 32;
+        for (int i = 0; i < 32; ++i) yb[i] = xb[i] * signs[i];
+        for (int step = 1; step < 32; step <<= 1) {
+            for (int i = 0; i < 32; i += step << 1) {
+                for (int j = 0; j < step; ++j) {
+                    const float a = yb[i + j], b = yb[i + j + step];
+                    yb[i + j] = a + b; yb[i + j + step] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < 32; ++i) yb[i] *= nrm;
+    }
+#endif
+}

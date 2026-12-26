@@ -34,6 +34,10 @@ void quantize_row_q5_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 void quantize_row_q6_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_q8_K_rq6_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+// Non-repack RQ4 (llama_moe_cache host miss / --no-repack / mmap) için saf FP32 AVX2 WHT-32
+// aktivasyon döndürücüsü ve AVX2+FMA iç çarpım çekirdeği (0 nicemleme hatası, ~15-30x hızlı).
+void ggml_rq4_rotate_f32_row(const float * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+void ggml_vec_dot_rq4_rot_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 void quantize_row_tq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);

@@ -119,22 +119,8 @@ llama_model_qwen2moe::graph::graph(const llm_graph_params & params) : llm_graph_
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        ggml_tensor * moe_out =
-            build_moe_ffn(cur,
-                    model.layers[il].ffn_gate_inp,
-                    model.layers[il].ffn_up_exps,
-                    model.layers[il].ffn_gate_exps,
-                    model.layers[il].ffn_down_exps,
-                    nullptr,
-                    n_expert, n_expert_used,
-                    LLM_FFN_SILU, false,
-                    hparams.expert_weights_scale,
-                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
-                    il);
-        cb(moe_out, "ffn_moe_out", il);
-
-        // FFN shared expert
-        {
+        ggml_tensor * ffn_shexp_out = nullptr;
+        auto build_shexp = [&]() -> ggml_tensor * {
             ggml_tensor * cur_gate_inp = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
             cb(cur_gate_inp, "ffn_shexp_gate_inp", il);
 
@@ -150,9 +136,28 @@ llama_model_qwen2moe::graph::graph(const llm_graph_params & params) : llm_graph_
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur_ffn, "ffn_shexp", il);
 
-            ggml_tensor * ffn_shexp_out = ggml_mul(ctx0, cur_ffn, cur_gate);
-            cb(ffn_shexp_out, "ffn_shexp_out", il);
+            ggml_tensor * s = ggml_mul(ctx0, cur_ffn, cur_gate);
+            cb(s, "ffn_shexp_out", il);
+            return s;
+        };
 
+        ggml_tensor * moe_out =
+            build_moe_ffn(cur,
+                    model.layers[il].ffn_gate_inp,
+                    model.layers[il].ffn_up_exps,
+                    model.layers[il].ffn_gate_exps,
+                    model.layers[il].ffn_down_exps,
+                    nullptr,
+                    n_expert, n_expert_used,
+                    LLM_FFN_SILU, false,
+                    hparams.expert_weights_scale,
+                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                    il,
+                    nullptr, nullptr, nullptr, nullptr, 1e-5f,
+                    &ffn_shexp_out, build_shexp);
+        cb(moe_out, "ffn_moe_out", il);
+
+        {
             moe_out = ggml_add(ctx0, moe_out, ffn_shexp_out);
             cb(moe_out, "ffn_out", il);
 

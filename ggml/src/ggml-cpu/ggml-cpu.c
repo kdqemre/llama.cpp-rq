@@ -1280,8 +1280,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const bool src1_cont = ggml_is_contiguous(src1);
+    const bool use_rq4_rot =
+        !params->use_ref && type == GGML_TYPE_RQ4 && src1->type == GGML_TYPE_F32 && (ne10 % 32 == 0);
 
-    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
+    ggml_vec_dot_t const vec_dot      = use_rq4_rot ? ggml_vec_dot_rq4_rot_f32 : type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     // stores a BF16 result; an F32 result is stored by ggml_deinterleave_f32
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
@@ -1298,8 +1300,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         return;
     }
 
-    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+    const bool use_wdata = use_rq4_rot || (src1->type != vec_dot_type);
+    const void * wdata = use_wdata ? params->wdata : src1->data;
+    const size_t row_size = use_rq4_rot ? ((size_t) ne10 * sizeof(float)) : ggml_row_size(vec_dot_type, ne10);
 
     assert(ne12 % ne02 == 0);
     assert(ne13 % ne03 == 0);
@@ -1308,7 +1311,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
-    const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
+    const size_t src1_col_stride = (src1_cont || use_wdata) ? row_size : nb11;
 
     // attempt to reduce false-sharing (does not seem to make a difference)
     // 16 * 2, accounting for mmla kernels
@@ -1410,7 +1413,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //       the original src1 data pointer, so we should index using the indices directly
                 // TODO: this is a bit of a hack, we should probably have a better way to handle this
                 const char * src1_col = (const char*)wdata +
-                    (src1_cont || src1->type != vec_dot_type
+                    (src1_cont || use_wdata
                         ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 char * dst_col = (char *) dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3);
@@ -1576,7 +1579,51 @@ void ggml_compute_forward_mul_mat(
 UseGgmlGemm1:;
 #endif
 
-    if (src1->type != vec_dot_type) {
+    const bool use_rq4_rot =
+        !params->use_ref && src0->type == GGML_TYPE_RQ4 && src1->type == GGML_TYPE_F32 && (ne10 % 32 == 0);
+    if (use_rq4_rot) {
+        char * wdata = params->wdata;
+        const size_t nbw0 = 32u * sizeof(float);
+        const size_t nbw1 = (size_t) (ne10 / 32) * nbw0;
+        assert(params->wsize >= (size_t) ne13 * (size_t) ne12 * (size_t) ne11 * nbw1);
+        const int64_t nblocks = ne10 / 32;
+        const int64_t n_rows  = ne13 * ne12 * ne11;
+        if (n_rows < nth) {
+            // 1 blok = 128 B = 2x64 B önbellek satırı (false-sharing sıfır)
+            const int64_t ntasks    = n_rows * nblocks;
+            const int64_t n_chunks  = (ntasks + 7) / 8;
+            const int64_t n_workers = MIN((int64_t) nth, n_chunks);
+            if (ith < n_workers) {
+                const int64_t t0 = MIN(((n_chunks * ith) / n_workers) * 8, ntasks);
+                const int64_t t1 = MIN(((n_chunks * (ith + 1)) / n_workers) * 8, ntasks);
+                int64_t t = t0;
+                while (t < t1) {
+                    const int64_t r   = t / nblocks;
+                    const int64_t ib0 = t - r * nblocks;
+                    const int64_t rem = t1 - t;
+                    const int64_t ib1 = (ib0 + rem < nblocks) ? (ib0 + rem) : nblocks;
+                    const int64_t i13 = r / (ne12 * ne11);
+                    const int64_t r12 = r - i13 * ne12 * ne11;
+                    const int64_t i12 = r12 / ne11;
+                    const int64_t i11 = r12 - i12 * ne11;
+                    const float * sptr = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11) + ib0 * 32;
+                    float * dptr = (float *) (wdata + (size_t) r * nbw1 + (size_t) ib0 * nbw0);
+                    ggml_rq4_rotate_f32_row(sptr, dptr, (ib1 - ib0) * 32);
+                    t += (ib1 - ib0);
+                }
+            }
+        } else {
+            for (int64_t r = ith; r < n_rows; r += nth) {
+                const int64_t i13 = r / (ne12 * ne11);
+                const int64_t r12 = r - i13 * ne12 * ne11;
+                const int64_t i12 = r12 / ne11;
+                const int64_t i11 = r12 - i12 * ne11;
+                const float * sptr = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
+                float * dptr = (float *) (wdata + (size_t) r * nbw1);
+                ggml_rq4_rotate_f32_row(sptr, dptr, ne10);
+            }
+        }
+    } else if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -1759,8 +1806,9 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const enum ggml_type type = src0->type;
+    const bool use_rq4_rot = (type == GGML_TYPE_RQ4 && src1->type == GGML_TYPE_F32 && wdata != src1->data);
 
-    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
+    ggml_vec_dot_t const vec_dot      = use_rq4_rot ? ggml_vec_dot_rq4_rot_f32 : type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     // stores the result: F32 is copied, BF16 is rounded
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
@@ -1967,8 +2015,12 @@ static void ggml_compute_forward_mul_mat_id(
     const int n_as  = ne02;       // n_expert
 
     void * wdata_cur = params->wdata;
+    const bool use_rq4_rot =
+        !params->use_ref && type == GGML_TYPE_RQ4 && src1->type == GGML_TYPE_F32 && (ne10 % 32 == 0);
 
-    if (src1->type != vec_dot_type) {
+    if (use_rq4_rot) {
+        incr_ptr_aligned(&wdata_cur, (size_t) ggml_nelements(src1) * sizeof(float), sizeof(int64_t));
+    } else if (src1->type != vec_dot_type) {
         incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
     }
 
@@ -1987,7 +2039,48 @@ static void ggml_compute_forward_mul_mat_id(
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
-    if (src1->type != vec_dot_type) {
+    if (use_rq4_rot) {
+        char * wdata = params->wdata;
+        const size_t nbw0 = 32u * sizeof(float);
+        const size_t nbw1 = (size_t) (ne10 / 32) * nbw0;
+        assert(params->wsize >= (size_t) ne13 * (size_t) ne12 * (size_t) ne11 * nbw1);
+        const int64_t nblocks = ne10 / 32;
+        const int64_t n_rows  = ne13 * ne12 * ne11;
+        if (n_rows < nth) {
+            const int64_t ntasks    = n_rows * nblocks;
+            const int64_t n_chunks  = (ntasks + 7) / 8;
+            const int64_t n_workers = MIN((int64_t) nth, n_chunks);
+            if (ith < n_workers) {
+                const int64_t t0 = MIN(((n_chunks * ith) / n_workers) * 8, ntasks);
+                const int64_t t1 = MIN(((n_chunks * (ith + 1)) / n_workers) * 8, ntasks);
+                int64_t t = t0;
+                while (t < t1) {
+                    const int64_t r   = t / nblocks;
+                    const int64_t ib0 = t - r * nblocks;
+                    const int64_t rem = t1 - t;
+                    const int64_t ib1 = (ib0 + rem < nblocks) ? (ib0 + rem) : nblocks;
+                    const int64_t i13 = r / (ne12 * ne11);
+                    const int64_t r12 = r - i13 * ne12 * ne11;
+                    const int64_t i12 = r12 / ne11;
+                    const int64_t i11 = r12 - i12 * ne11;
+                    const float * sptr = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11) + ib0 * 32;
+                    float * dptr = (float *) (wdata + (size_t) r * nbw1 + (size_t) ib0 * nbw0);
+                    ggml_rq4_rotate_f32_row(sptr, dptr, (ib1 - ib0) * 32);
+                    t += (ib1 - ib0);
+                }
+            }
+        } else {
+            for (int64_t r = ith; r < n_rows; r += nth) {
+                const int64_t i13 = r / (ne12 * ne11);
+                const int64_t r12 = r - i13 * ne12 * ne11;
+                const int64_t i12 = r12 / ne11;
+                const int64_t i11 = r12 - i12 * ne11;
+                const float * sptr = (const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
+                float * dptr = (float *) (wdata + (size_t) r * nbw1);
+                ggml_rq4_rotate_f32_row(sptr, dptr, ne10);
+            }
+        }
+    } else if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -2072,8 +2165,9 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const void * wdata = (use_rq4_rot || src1->type != vec_dot_type) ? params->wdata : src1->data;
+        const size_t row_size = use_rq4_rot ? ((size_t) ne10 * sizeof(float)) : ggml_row_size(vec_dot_type, ne10);
+        const bool   src1_cont_eff = use_rq4_rot ? true : src1_cont;
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
@@ -2114,7 +2208,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont_eff, wdata
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -3283,7 +3377,9 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_MUL_MAT:
                     {
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
-                        if (node->src[1]->type != vec_dot_type) {
+                        if (node->src[0]->type == GGML_TYPE_RQ4 && node->src[1]->type == GGML_TYPE_F32 && (node->src[1]->ne[0] % 32 == 0)) {
+                            cur = (size_t) ggml_nelements(node->src[1]) * sizeof(float);
+                        } else if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
                         }
                         // Workspace for tiled (see tiled.h)
@@ -3299,7 +3395,9 @@ struct ggml_cplan ggml_graph_plan(
                         const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
                         const int n_as = src0->ne[2];
                         // src1
-                        if (src1->type != vec_dot_type) {
+                        if (src0->type == GGML_TYPE_RQ4 && src1->type == GGML_TYPE_F32 && (src1->ne[0] % 32 == 0)) {
+                            cur += (size_t) ggml_nelements(src1) * sizeof(float) + sizeof(int64_t);
+                        } else if (src1->type != vec_dot_type) {
                             cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);
                         }
                         // matrix_row_counts
