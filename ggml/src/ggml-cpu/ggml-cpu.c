@@ -3470,10 +3470,277 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+static bool ggml_cpu_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (a == NULL || b == NULL || a->data == NULL || b->data == NULL) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+static bool ggml_cpu_split_moe_mul(
+        const struct ggml_tensor * mul,
+        const struct ggml_tensor ** out_full,
+        const struct ggml_tensor ** out_bcast) {
+    if (mul == NULL || mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    const struct ggml_tensor * s0 = mul->src[0];
+    const struct ggml_tensor * s1 = mul->src[1];
+    if (s0 == NULL || s1 == NULL) {
+        return false;
+    }
+    const bool s0_exp = s0->type == GGML_TYPE_F32 && ggml_is_contiguous(s0) && ggml_are_same_shape(s0, mul);
+    const bool s1_exp = s1->type == GGML_TYPE_F32 && ggml_is_contiguous(s1) && ggml_are_same_shape(s1, mul);
+    const bool s0_w   = s0->type == GGML_TYPE_F32 && ggml_is_contiguous(s0) &&
+                        s0->ne[0] == 1 && s0->ne[1] == mul->ne[1] && s0->ne[2] == mul->ne[2] && s0->ne[3] == mul->ne[3];
+    const bool s1_w   = s1->type == GGML_TYPE_F32 && ggml_is_contiguous(s1) &&
+                        s1->ne[0] == 1 && s1->ne[1] == mul->ne[1] && s1->ne[2] == mul->ne[2] && s1->ne[3] == mul->ne[3];
+    if (s0_exp && s1_w) {
+        *out_full  = s0;
+        *out_bcast = s1;
+        return true;
+    }
+    if (s1_exp && s0_w) {
+        *out_full  = s1;
+        *out_bcast = s0;
+        return true;
+    }
+    return false;
+}
+
+// CPU tarafında MoE ağırlıklı-toplam desenini eşleştir:
+// MUL(experts, weights) [+ opsiyonel 2. MUL] + n_exp*VIEW + (n_exp-1)*ADD.
+static bool ggml_cpu_match_moe_weighted_reduction(
+        const struct ggml_cgraph *  cgraph,
+        int                         node_idx,
+        const struct ggml_tensor ** out_experts,
+        const struct ggml_tensor ** out_expert_scale,
+        const struct ggml_tensor ** out_weights,
+        struct ggml_tensor **       out_dst,
+        int *                       out_node_count) {
+    const struct ggml_tensor * first = cgraph->nodes[node_idx];
+    if (first->op != GGML_OP_MUL || first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first)) {
+        return false;
+    }
+
+    const struct ggml_tensor * weighted     = first;
+    const struct ggml_tensor * experts      = NULL;
+    const struct ggml_tensor * expert_scale = NULL;
+    const struct ggml_tensor * weights      = NULL;
+    int                        mul_count    = 1;
+
+    if (node_idx + 1 < cgraph->n_nodes) {
+        const struct ggml_tensor * second = cgraph->nodes[node_idx + 1];
+        const struct ggml_tensor * scaled = NULL;
+        const struct ggml_tensor * route  = NULL;
+        const struct ggml_tensor * raw    = NULL;
+        const struct ggml_tensor * scale  = NULL;
+        if (ggml_cpu_split_moe_mul(second, &scaled, &route) &&
+            scaled == first &&
+            ggml_cpu_split_moe_mul(first, &raw, &scale)) {
+            weighted     = second;
+            experts      = raw;
+            expert_scale = scale;
+            weights      = route;
+            mul_count    = 2;
+        }
+    }
+
+    if (experts == NULL && !ggml_cpu_split_moe_mul(first, &experts, &weights)) {
+        return false;
+    }
+
+    const int     n_exp    = (int) weighted->ne[1];
+    const int64_t n_tokens = weighted->ne[2] * weighted->ne[3];
+    if (n_exp < 2 || n_exp > 15) {
+        return false;
+    }
+
+    const int node_count = 2 * n_exp + mul_count - 1;
+    if (node_count >= 32 || node_idx + node_count > cgraph->n_nodes) {
+        return false;
+    }
+
+    enum ggml_op               ops[32];
+    const struct ggml_tensor * views[16];
+    int                        n_views = 0;
+    int                        n_adds  = 0;
+    const struct ggml_tensor * prev    = NULL;
+
+    ops[0] = GGML_OP_MUL;
+    if (mul_count == 2) {
+        ops[1] = GGML_OP_MUL;
+    }
+
+    for (int offset = mul_count; offset < node_count; ++offset) {
+        const struct ggml_tensor * cand = cgraph->nodes[node_idx + offset];
+        ops[offset] = cand->op;
+
+        if (cand->op == GGML_OP_VIEW) {
+            if (n_views >= n_exp || cand->src[0] != weighted || cand->view_src != weighted ||
+                cand->type != GGML_TYPE_F32 || cand->ne[0] != weighted->ne[0] ||
+                cand->ne[1] != n_tokens || cand->ne[2] != 1 || cand->ne[3] != 1 ||
+                cand->nb[0] != weighted->nb[0] || cand->nb[1] != weighted->nb[2] ||
+                cand->view_offs != (size_t) n_views * weighted->nb[1]) {
+                return false;
+            }
+            views[n_views++] = cand;
+            continue;
+        }
+
+        if (cand->op != GGML_OP_ADD || n_views < 2 || n_adds + 1 >= n_views) {
+            return false;
+        }
+        const struct ggml_tensor * lhs = (n_adds == 0) ? views[0] : prev;
+        const struct ggml_tensor * rhs = views[n_adds + 1];
+        if (cand->src[0] != lhs || cand->src[1] != rhs || cand->type != GGML_TYPE_F32) {
+            return false;
+        }
+        prev = cand;
+        ++n_adds;
+    }
+
+    if (n_views != n_exp || n_adds != n_exp - 1 || prev == NULL) {
+        return false;
+    }
+    if (!ggml_is_contiguous(prev) || prev->ne[0] != weighted->ne[0] ||
+        prev->ne[1] != n_tokens || prev->ne[2] != 1 || prev->ne[3] != 1) {
+        return false;
+    }
+
+    const int output_idx = node_idx + node_count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops, &output_idx, 1)) {
+        return false;
+    }
+
+    struct ggml_tensor * dst = cgraph->nodes[output_idx];
+    if (ggml_cpu_tensors_overlap(dst, experts) ||
+        ggml_cpu_tensors_overlap(dst, weights) ||
+        ggml_cpu_tensors_overlap(dst, expert_scale)) {
+        return false;
+    }
+
+    *out_experts      = experts;
+    *out_expert_scale = expert_scale;
+    *out_weights      = weights;
+    *out_dst          = dst;
+    *out_node_count   = node_count;
+    return true;
+}
+
+// GPU moe-weighted-reduction.cu (FMA) ile 0-ULP bit-kesin eşleşen AVX2+FMA MoE ağırlıklı toplam çekirdeği.
+// 7 bariyer ve tüm ara RAM yazma/okuma trafiğini sıfırlar.
+static void ggml_compute_forward_moe_weighted_sum_fused(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor *         experts,
+        const struct ggml_tensor *         expert_scale,
+        const struct ggml_tensor *         weights,
+        struct ggml_tensor *               dst) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t n_embd   = experts->ne[0];
+    const int     n_exp    = (int) experts->ne[1];
+    const int64_t n_tokens = experts->ne[2] * experts->ne[3];
+
+    const float * exp_base = (const float *) experts->data;
+    const float * w_base   = (const float *) weights->data;
+    const float * s_base   = expert_scale ? (const float *) expert_scale->data : NULL;
+    float *       dst_base = (float *) dst->data;
+
+    const int64_t exp_stride_e = (int64_t) (experts->nb[1] / sizeof(float));
+    const int64_t exp_stride_t = (int64_t) (experts->nb[2] / sizeof(float));
+    const int64_t dst_stride_t = (int64_t) (dst->nb[1] / sizeof(float));
+
+    // 16 float = 64 B önbellek satırı: küçük n_tokens (decode n=1) durumunda false-sharing'siz
+    // paralel satır dilimleme; büyük n_tokens'ta token bazlı paralel paylaşım.
+    const int64_t n_col_chunks = (n_embd + 15) / 16;
+    const int64_t total_chunks = n_tokens * n_col_chunks;
+    const int64_t c0 = (total_chunks * ith) / nth;
+    const int64_t c1 = (total_chunks * (ith + 1)) / nth;
+
+    for (int64_t c = c0; c < c1; ) {
+        const int64_t tok  = c / n_col_chunks;
+        const int64_t col0 = (c - tok * n_col_chunks) * 16;
+        const int64_t rem  = c1 - c;
+        const int64_t cc   = MIN(rem, n_col_chunks - (c - tok * n_col_chunks));
+        const int64_t col1 = MIN(n_embd, col0 + cc * 16);
+
+        const float * exp_tok = exp_base + tok * exp_stride_t;
+        const float * w_tok   = w_base + tok * n_exp;
+        const float * s_tok   = s_base ? (s_base + tok * n_exp) : NULL;
+        float *       dst_tok = dst_base + tok * dst_stride_t;
+
+        int64_t i = col0;
+#if defined(__AVX2__)
+        // Ağırlık yayınlarını iç sütun döngüsünün dışına al.
+        __m256 vw[16];
+        for (int e = 0; e < n_exp; ++e) {
+            vw[e] = _mm256_set1_ps(w_tok[e]);
+        }
+        if (s_tok == NULL) {
+            for (; i + 8 <= col1; i += 8) {
+                __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(exp_tok + i), vw[0]);
+                for (int e = 1; e < n_exp; ++e) {
+                    const __m256 ev = _mm256_loadu_ps(exp_tok + e * exp_stride_e + i);
+#if defined(__FMA__)
+                    acc = _mm256_fmadd_ps(ev, vw[e], acc);
+#else
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(ev, vw[e]));
+#endif
+                }
+                _mm256_storeu_ps(dst_tok + i, acc);
+            }
+        } else {
+            __m256 vs[16];
+            for (int e = 0; e < n_exp; ++e) {
+                vs[e] = _mm256_set1_ps(s_tok[e]);
+            }
+            for (; i + 8 <= col1; i += 8) {
+                __m256 p0  = _mm256_mul_ps(_mm256_loadu_ps(exp_tok + i), vs[0]);
+                __m256 acc = _mm256_mul_ps(p0, vw[0]);
+                for (int e = 1; e < n_exp; ++e) {
+                    const __m256 pe = _mm256_mul_ps(_mm256_loadu_ps(exp_tok + e * exp_stride_e + i), vs[e]);
+#if defined(__FMA__)
+                    acc = _mm256_fmadd_ps(pe, vw[e], acc);
+#else
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(pe, vw[e]));
+#endif
+                }
+                _mm256_storeu_ps(dst_tok + i, acc);
+            }
+        }
+#endif
+        if (s_tok == NULL) {
+            for (; i < col1; ++i) {
+                float acc = exp_tok[i] * w_tok[0];
+                for (int e = 1; e < n_exp; ++e) {
+                    acc = fmaf(exp_tok[e * exp_stride_e + i], w_tok[e], acc);
+                }
+                dst_tok[i] = acc;
+            }
+        } else {
+            for (; i < col1; ++i) {
+                float acc = (exp_tok[i] * s_tok[0]) * w_tok[0];
+                for (int e = 1; e < n_exp; ++e) {
+                    acc = fmaf(exp_tok[e * exp_stride_e + i] * s_tok[e], w_tok[e], acc);
+                }
+                dst_tok[i] = acc;
+            }
+        }
+
+        c += cc;
+    }
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
-        const struct ggml_compute_params * params,
+        struct ggml_compute_params * params,
         const struct ggml_cplan * cplan) {
 
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
@@ -3498,6 +3765,44 @@ static int ggml_cpu_try_fuse_ops(
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
             }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT_ID && node_n + 2 < cgraph->n_nodes) {
+        // CPU_REPACK RQ için MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SWIGLU_SPLIT füzyonu.
+        struct ggml_tensor * mm0 = cgraph->nodes[node_n];
+        struct ggml_tensor * mm1 = cgraph->nodes[node_n + 1];
+        struct ggml_tensor * glu = cgraph->nodes[node_n + 2];
+        if (mm1->op == GGML_OP_MUL_MAT_ID &&
+            glu->op == GGML_OP_GLU &&
+            ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+            ggml_get_op_params_i32(glu, 1) == 0 &&
+            ((glu->src[0] == mm0 && glu->src[1] == mm1) ||
+             (glu->src[0] == mm1 && glu->src[1] == mm0))) {
+            const enum ggml_op fuse_ops[3] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+            const int          out_idx     = node_n + 2;
+            if (ggml_can_fuse_subgraph(cgraph, node_n, 3, fuse_ops, &out_idx, 1)) {
+                struct ggml_tensor * gate_mm = glu->src[0];
+                struct ggml_tensor * up_mm   = glu->src[1];
+                if (!ggml_cpu_tensors_overlap(glu, gate_mm->src[1]) &&
+                    !ggml_cpu_tensors_overlap(glu, gate_mm->src[2]) &&
+                    ggml_cpu_extra_compute_forward_mmid_swiglu_fused(params, gate_mm, up_mm, glu)) {
+                    return 2;
+                }
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL) {
+        // MoE ağırlıklı uzman toplamı füzyonu (MUL + n_exp*VIEW + (n_exp-1)*ADD).
+        const struct ggml_tensor * experts      = NULL;
+        const struct ggml_tensor * expert_scale = NULL;
+        const struct ggml_tensor * weights      = NULL;
+        struct ggml_tensor *       dst          = NULL;
+        int                        node_count   = 0;
+        if (ggml_cpu_match_moe_weighted_reduction(cgraph, node_n, &experts, &expert_scale, &weights, &dst, &node_count)) {
+            ggml_compute_forward_moe_weighted_sum_fused(params, experts, expert_scale, weights, dst);
+            return node_count - 1;
         }
     }
 

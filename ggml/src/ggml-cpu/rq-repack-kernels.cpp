@@ -618,11 +618,13 @@ static void rq_kernel_avx2_tile(int nb, float * const s_ptrs[M], int tile_x,
     }
 }
 
-// 2-karo (16 çıkış satırı) M=1 decode çekirdeği: her aktivasyon 1 kez yayınlanır,
-// 4 bağımsız AVX-VNNI biriktirme zinciri çift VNNI portunu doyurur (~14 YMM <= 16).
+// Çift-karo M=1 decode çekirdeği: iki bağımsız 8-satırlık ağırlık karosunu (btab0, btab1)
+// aynı act32 aktivasyonuyla tek geçişte 0-spill hesaplar (hem normal 2-karo decode hem
+// füzyonlu gate+up decode için ortak kullanılır).
 template <rq_kind K>
-static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
-                                 const void * vx, const act32 * ay) {
+static void rq_kernel_avx2_m1_pair(int nb, float * s0, float * s1,
+                                   const void * btab0_v, const void * btab1_v,
+                                   const act32 * ay) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
 
@@ -637,8 +639,8 @@ static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
     };
 
     if constexpr (K == rq_kind::RQ2) {
-        const block_rq2x8 * btab0 = (const block_rq2x8 *) vx + (size_t) (tile_x + 0) * nb;
-        const block_rq2x8 * btab1 = (const block_rq2x8 *) vx + (size_t) (tile_x + 1) * nb;
+        const block_rq2x8 * btab0 = (const block_rq2x8 *) btab0_v;
+        const block_rq2x8 * btab1 = (const block_rq2x8 *) btab1_v;
         const __m256i m03 = _mm256_set1_epi8(0x03);
         for (int l = 0; l < nb; ++l) {
             if (l + 2 < nb) {
@@ -671,8 +673,8 @@ static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
             }
         }
     } else if constexpr (K == rq_kind::RQ3) {
-        const block_rq3x8 * btab0 = (const block_rq3x8 *) vx + (size_t) (tile_x + 0) * nb;
-        const block_rq3x8 * btab1 = (const block_rq3x8 *) vx + (size_t) (tile_x + 1) * nb;
+        const block_rq3x8 * btab0 = (const block_rq3x8 *) btab0_v;
+        const block_rq3x8 * btab1 = (const block_rq3x8 *) btab1_v;
         const __m256i m03 = _mm256_set1_epi8(0x03);
         const __m256i m04 = _mm256_set1_epi8(0x04);
         for (int l = 0; l < nb; ++l) {
@@ -723,8 +725,8 @@ static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
             }
         }
     } else if constexpr (K == rq_kind::RQ4) {
-        const block_rq4x8 * btab0 = (const block_rq4x8 *) vx + (size_t) (tile_x + 0) * nb;
-        const block_rq4x8 * btab1 = (const block_rq4x8 *) vx + (size_t) (tile_x + 1) * nb;
+        const block_rq4x8 * btab0 = (const block_rq4x8 *) btab0_v;
+        const block_rq4x8 * btab1 = (const block_rq4x8 *) btab1_v;
         const __m256i m0f = _mm256_set1_epi8(0x0F);
         for (int l = 0; l < nb; ++l) {
             if (l + 2 < nb) {
@@ -754,8 +756,8 @@ static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
             }
         }
     } else if constexpr (K == rq_kind::RQ3P16) {
-        const block_rq3p16x8 * btab0 = (const block_rq3p16x8 *) vx + (size_t) (tile_x + 0) * nb;
-        const block_rq3p16x8 * btab1 = (const block_rq3p16x8 *) vx + (size_t) (tile_x + 1) * nb;
+        const block_rq3p16x8 * btab0 = (const block_rq3p16x8 *) btab0_v;
+        const block_rq3p16x8 * btab1 = (const block_rq3p16x8 *) btab1_v;
         const __m256i m03 = _mm256_set1_epi8(0x03);
         const __m256i m04 = _mm256_set1_epi8(0x04);
         for (int l = 0; l < nb; ++l) {
@@ -814,8 +816,8 @@ static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
             }
         }
     } else if constexpr (K == rq_kind::RQFP4) {
-        const block_rqfp4x8 * btab0 = (const block_rqfp4x8 *) vx + (size_t) (tile_x + 0) * nb;
-        const block_rqfp4x8 * btab1 = (const block_rqfp4x8 *) vx + (size_t) (tile_x + 1) * nb;
+        const block_rqfp4x8 * btab0 = (const block_rqfp4x8 *) btab0_v;
+        const block_rqfp4x8 * btab1 = (const block_rqfp4x8 *) btab1_v;
         const __m256i m0f = _mm256_set1_epi8(0x0F);
         for (int l = 0; l < nb; ++l) {
             if (l + 3 < nb) {
@@ -840,8 +842,26 @@ static void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
         }
     }
 
-    _mm256_storeu_ps(s + (size_t) (tile_x + 0) * 8, acc0);
-    _mm256_storeu_ps(s + (size_t) (tile_x + 1) * 8, acc1);
+    _mm256_storeu_ps(s0, acc0);
+    _mm256_storeu_ps(s1, acc1);
+}
+
+template <rq_kind K>
+static inline void rq_kernel_avx2_m1_x2(int nb, float * s, int tile_x,
+                                        const void * vx, const act32 * ay) {
+    const size_t tile_bytes =
+        (K == rq_kind::RQ2)    ? (size_t) nb * sizeof(block_rq2x8) :
+        (K == rq_kind::RQ3)    ? (size_t) nb * sizeof(block_rq3x8) :
+        (K == rq_kind::RQ4)    ? (size_t) nb * sizeof(block_rq4x8) :
+        (K == rq_kind::RQ3P16) ? (size_t) nb * sizeof(block_rq3p16x8) :
+                                 (size_t) nb * sizeof(block_rqfp4x8);
+    const uint8_t * base = (const uint8_t *) vx;
+    rq_kernel_avx2_m1_pair<K>(nb,
+                              s + (size_t) (tile_x + 0) * 8,
+                              s + (size_t) (tile_x + 1) * 8,
+                              base + (size_t) (tile_x + 0) * tile_bytes,
+                              base + (size_t) (tile_x + 1) * tile_bytes,
+                              ay);
 }
 
 #endif // __AVX2__
@@ -994,6 +1014,39 @@ static void rq_gemv_dispatch(int n, float * s, size_t bs, const void * vx,
     for (; x < ntiles; ++x) {
         rq_run_tile<K, 1>(nb, s_ptrs, x, vx, yrow);
     }
+}
+
+template <rq_kind K>
+static void rq_gemv_pair_dispatch(int n, float * s0, float * s1,
+                                  const void * vx0, const void * vx1,
+                                  const void * vy, int nc) {
+    const int nb     = n / rq_block_k(K);
+    const int ntiles = nc / 8;
+#if defined(__AVX2__)
+    if constexpr (K == rq_kind::RQ2 || K == rq_kind::RQ3 || K == rq_kind::RQ4 ||
+                  K == rq_kind::RQ3P16 || K == rq_kind::RQFP4) {
+        const size_t tile_bytes =
+            (K == rq_kind::RQ2)    ? (size_t) nb * sizeof(block_rq2x8) :
+            (K == rq_kind::RQ3)    ? (size_t) nb * sizeof(block_rq3x8) :
+            (K == rq_kind::RQ4)    ? (size_t) nb * sizeof(block_rq4x8) :
+            (K == rq_kind::RQ3P16) ? (size_t) nb * sizeof(block_rq3p16x8) :
+                                     (size_t) nb * sizeof(block_rqfp4x8);
+        const uint8_t * b0 = (const uint8_t *) vx0;
+        const uint8_t * b1 = (const uint8_t *) vx1;
+        const act32 *   ay = (const act32 *) vy;
+        for (int x = 0; x < ntiles; ++x) {
+            rq_kernel_avx2_m1_pair<K>(nb,
+                                      s0 + (size_t) x * 8,
+                                      s1 + (size_t) x * 8,
+                                      b0 + (size_t) x * tile_bytes,
+                                      b1 + (size_t) x * tile_bytes,
+                                      ay);
+        }
+        return;
+    }
+#endif
+    rq_gemv_dispatch<K>(n, s0, (size_t) nc, vx0, vy, 1, nc);
+    rq_gemv_dispatch<K>(n, s1, (size_t) nc, vx1, vy, 1, nc);
 }
 
 // L2/L1 öbekli GEMM dağıtıcısı:
@@ -1341,6 +1394,37 @@ void gemv(enum ggml_type type, int n, float * s, size_t bs, const void * vx,
             break;
         default:
             assert(false && "desteklenmeyen RQ gemv tipi");
+            break;
+    }
+}
+
+void gemv_pair(enum ggml_type type, int n, float * s0, float * s1,
+               const void * vx0, const void * vx1, const void * vy, int nc) {
+    assert(nc % 8 == 0);
+    switch (type) {
+        case GGML_TYPE_RQ2:
+            assert(n % 256 == 0);
+            rq_gemv_pair_dispatch<rq_kind::RQ2>(n, s0, s1, vx0, vx1, vy, nc);
+            break;
+        case GGML_TYPE_RQ3:
+            assert(n % 256 == 0);
+            rq_gemv_pair_dispatch<rq_kind::RQ3>(n, s0, s1, vx0, vx1, vy, nc);
+            break;
+        case GGML_TYPE_RQ4:
+            assert(n % 256 == 0);
+            rq_gemv_pair_dispatch<rq_kind::RQ4>(n, s0, s1, vx0, vx1, vy, nc);
+            break;
+        case GGML_TYPE_RQ3P16:
+            assert(n % 256 == 0);
+            rq_gemv_pair_dispatch<rq_kind::RQ3P16>(n, s0, s1, vx0, vx1, vy, nc);
+            break;
+        case GGML_TYPE_RQFP4:
+            assert(n % 64 == 0);
+            rq_gemv_pair_dispatch<rq_kind::RQFP4>(n, s0, s1, vx0, vx1, vy, nc);
+            break;
+        default:
+            gemv(type, n, s0, (size_t) nc, vx0, vy, 1, nc);
+            gemv(type, n, s1, (size_t) nc, vx1, vy, 1, nc);
             break;
     }
 }

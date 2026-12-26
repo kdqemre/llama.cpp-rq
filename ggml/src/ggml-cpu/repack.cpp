@@ -8,6 +8,7 @@
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "traits.h"
+#include "vec.h"
 
 #include "arch-fallback.h"
 
@@ -4815,6 +4816,226 @@ class tensor_traits : public tensor_traits_base {
                 break;
         }
         return false;
+    }
+
+    // Füzyonlu MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SWIGLU_SPLIT (RQ act32 tipleri için 0-ULP):
+    // Tek act32 nicemleme, tek ids gruplaması, tek bariyer ve sıfır ara DRAM trafiği.
+    bool compute_forward_mmid_swiglu_fused(
+            struct ggml_compute_params * params,
+            struct ggml_tensor *         gate_mm,
+            struct ggml_tensor *         up_mm,
+            struct ggml_tensor *         glu_dst) override {
+        constexpr bool is_rq_act32 =
+            PARAM_TYPE == GGML_TYPE_RQ2 || PARAM_TYPE == GGML_TYPE_RQ3 ||
+            PARAM_TYPE == GGML_TYPE_RQ4 || PARAM_TYPE == GGML_TYPE_RQ3P16 ||
+            PARAM_TYPE == GGML_TYPE_RQFP4;
+        if constexpr (!is_rq_act32) {
+            return false;
+        } else {
+            const ggml_tensor * gate_src0 = gate_mm->src[0];
+            const ggml_tensor * up_src0   = up_mm->src[0];
+            const ggml_tensor * src1      = gate_mm->src[1];
+            const ggml_tensor * ids       = gate_mm->src[2];
+
+            if (!gate_src0 || !up_src0 || !src1 || !ids ||
+                up_mm->src[1] != src1 || up_mm->src[2] != ids ||
+                gate_mm->src[3] != nullptr || up_mm->src[3] != nullptr ||
+                gate_mm->src[4] != nullptr || up_mm->src[4] != nullptr ||
+                gate_src0->type != PARAM_TYPE || up_src0->type != PARAM_TYPE ||
+                src1->type != GGML_TYPE_F32 ||
+                ids->type != GGML_TYPE_I32 || ids->ne[1] != src1->ne[2] ||
+                gate_mm->type != GGML_TYPE_F32 || up_mm->type != GGML_TYPE_F32 ||
+                glu_dst->type != GGML_TYPE_F32 ||
+                gate_src0->ne[0] != src1->ne[0] ||
+                gate_src0->ne[0] != up_src0->ne[0] ||
+                gate_src0->ne[1] != up_src0->ne[1] ||
+                gate_src0->ne[2] != up_src0->ne[2] ||
+                gate_src0->ne[3] != 1 || up_src0->ne[3] != 1 ||
+                src1->ne[3] != 1 || glu_dst->ne[3] != 1 ||
+                gate_src0->nb[0] != ggml_type_size(gate_src0->type) ||
+                up_src0->nb[0] != ggml_type_size(up_src0->type) ||
+                src1->nb[0] != ggml_type_size(src1->type) ||
+                glu_dst->nb[0] != sizeof(float) ||
+                glu_dst->nb[0] > glu_dst->nb[1] ||
+                glu_dst->nb[1] > glu_dst->nb[2] ||
+                glu_dst->nb[2] > glu_dst->nb[3] ||
+                glu_dst->ne[0] != gate_src0->ne[1] ||
+                glu_dst->ne[1] != ids->ne[0] ||
+                glu_dst->ne[2] != src1->ne[2] ||
+                (gate_src0->ne[1] % NB_COLS) != 0) {
+                return false;
+            }
+
+            const int64_t ne00 = gate_src0->ne[0];
+            const int64_t ne01 = gate_src0->ne[1];
+            const int64_t ne02 = gate_src0->ne[2];
+            const size_t  nb01_g = gate_src0->nb[1];
+            const size_t  nb02_g = gate_src0->nb[2];
+            const size_t  nb01_u = up_src0->nb[1];
+            const size_t  nb02_u = up_src0->nb[2];
+
+            const int64_t ne10 = src1->ne[0];
+            const int64_t ne11 = src1->ne[1];
+            const int64_t ne12 = src1->ne[2];
+            const size_t  nb1  = glu_dst->nb[1];
+            const size_t  nb2  = glu_dst->nb[2];
+
+            const int n_ids = (int) ids->ne[0];
+            const int n_as  = (int) ne02;
+
+            const size_t nbw1 = ACT::row_size(ne10);
+            const size_t nbw2 = nbw1 * (size_t) ne11;
+            const size_t nbw3 = nbw2 * (size_t) ne12;
+
+            struct mmid_row_mapping {
+                int32_t i1;
+                int32_t i2;
+            };
+
+            const size_t base_wsize =
+                GGML_PAD(nbw3, sizeof(int64_t)) +
+                (size_t) n_as * (size_t) (ne12 + 1) * sizeof(mmid_row_mapping);
+            const size_t required_wsize =
+                base_wsize + sizeof(int64_t) + (size_t) n_ids * (size_t) ne12 * sizeof(rq_mmid_task);
+            if (params->wsize < required_wsize) {
+                return false;
+            }
+
+            const int ith = params->ith;
+            const int nth = params->nth;
+
+            auto * wdata          = (char *) params->wdata;
+            auto * wdata_src1_end = (char *) wdata + GGML_PAD(nbw3, sizeof(int64_t));
+            auto * matrix_row_counts = (int64_t *) (wdata_src1_end);
+            auto * matrix_rows       = (struct mmid_row_mapping *) (matrix_row_counts + n_as);
+            auto * rq_ntasks_ptr     = (int64_t *) (matrix_rows + (size_t) n_as * (size_t) ne12);
+            auto * rq_tasks          = (rq_mmid_task *) (rq_ntasks_ptr + 1);
+            const int64_t rq_task_cap =
+                (int64_t) ((params->wsize - (base_wsize + sizeof(int64_t))) / sizeof(rq_mmid_task));
+
+            // 1) Aktivasyon nicemleme: tek geçiş (gate ve up aynı act32'yi paylaşır).
+            rq_quantize_act32_parallel_cached<PARAM_TYPE>(src1, wdata, ith, nth);
+
+            // 2) Uzman-token eşlemesi ve 2D dinamik görev listesi: tek geçiş.
+            if (ith == 0) {
+                memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
+                for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                    for (int32_t id = 0; id < n_ids; ++id) {
+                        const int32_t i02 =
+                            *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                        GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                        if (i02 == -1) {
+                            memset((char *) glu_dst->data + (size_t) id * nb1 + (size_t) iid1 * nb2, 0,
+                                   (size_t) ne01 * sizeof(float));
+                            continue;
+                        }
+                        matrix_rows[(size_t) i02 * (size_t) ne12 + (size_t) matrix_row_counts[i02]] = { id, iid1 };
+                        matrix_row_counts[i02] += 1;
+                    }
+                }
+
+                int64_t n_base = 0;
+                for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                    n_base += (matrix_row_counts[cur_a] + 3) / 4;
+                }
+                const int64_t n_tiles = ne01 / NB_COLS;
+                int64_t row_splits = 1;
+                const int64_t target_tasks = (int64_t) nth * 4;
+                if (n_base > 0 && n_base < target_tasks && n_tiles >= 2 && rq_task_cap >= n_base) {
+                    const int64_t want        = (target_tasks + n_base - 1) / n_base;
+                    const int64_t max_by_rows = n_tiles / 2;
+                    const int64_t max_by_cap  = rq_task_cap / n_base;
+                    row_splits = MAX((int64_t) 1, MIN(want, MIN(max_by_rows, max_by_cap)));
+                }
+
+                int64_t nt = 0;
+                for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                    const int64_t cne1 = matrix_row_counts[cur_a];
+                    for (int64_t ir1 = 0; ir1 < cne1; ir1 += 4) {
+                        const uint32_t m_eff = (uint32_t) MIN((int64_t) 4, cne1 - ir1);
+                        for (int64_t sp = 0; sp < row_splits; ++sp) {
+                            const int64_t t0 = (n_tiles * sp) / row_splits;
+                            const int64_t t1 = (n_tiles * (sp + 1)) / row_splits;
+                            if (t0 >= t1) continue;
+                            const int32_t  rstart = (int32_t) (t0 * NB_COLS);
+                            const uint32_t rcount = (uint32_t) ((t1 - t0) * NB_COLS);
+                            rq_tasks[nt++] = {
+                                (int32_t) cur_a,
+                                (int32_t) ir1,
+                                rstart,
+                                (rcount << 4) | (m_eff & 0xFu)
+                            };
+                        }
+                    }
+                }
+                *rq_ntasks_ptr = nt;
+                ggml_threadpool_chunk_set(params->threadpool, nth);
+            }
+
+            ggml_barrier(params->threadpool);
+
+            // 3) 2D dinamik görev çalma:
+            //    - M=1 (decode): gemv_pair ile tek geçişte 1x act32 okuma + gate/up + ggml_vec_swiglu_f32.
+            //    - M>=2 (prefill): 16-satırlık (2 karo, L1d-sıcak) dilimlerde gate + up + ggml_vec_swiglu_f32.
+            const int64_t n_rq_tasks = *rq_ntasks_ptr;
+            constexpr int SUB_MAX = 16;
+            alignas(32) float g_buf[4][SUB_MAX];
+            alignas(32) float u_buf[4][SUB_MAX];
+
+            for (int64_t task_id = ith; task_id < n_rq_tasks; task_id = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                const rq_mmid_task task = rq_tasks[task_id];
+                const int     cur_a     = task.cur_a;
+                const int64_t ir1       = task.ir1;
+                const int     row_start = task.row_start;
+                const int     row_count = (int) (task.row_count_m >> 4);
+                const int     m_eff     = (int) (task.row_count_m & 0xFu);
+
+                const char * gate_cur = (const char *) gate_src0->data + ACT::batch_offset(ne10, ne01, nb02_g, cur_a);
+                const char * up_cur   = (const char *) up_src0->data   + ACT::batch_offset(ne10, ne01, nb02_u, cur_a);
+
+                if (m_eff == 1) {
+                    const struct mmid_row_mapping rm = matrix_rows[(size_t) cur_a * (size_t) ne12 + (size_t) ir1];
+                    const int id = rm.i1;
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = rm.i2;
+                    const char * src1_col = (const char *) wdata + ((size_t) i11 * nbw1 + (size_t) i12 * nbw2);
+                    float * dst_col = (float *) ((char *) glu_dst->data + ((size_t) id * nb1 + (size_t) i12 * nb2)) + row_start;
+
+                    for (int off = 0; off < row_count; off += SUB_MAX) {
+                        const int sub = (row_count - off < SUB_MAX) ? (row_count - off) : SUB_MAX;
+                        const char * g_rows = gate_cur + ACT::row_offset(ne00, nb01_g, row_start + off);
+                        const char * u_rows = up_cur   + ACT::row_offset(ne00, nb01_u, row_start + off);
+                        rq_repack::gemv_pair(PARAM_TYPE, ne00, g_buf[0], u_buf[0], g_rows, u_rows, src1_col, sub);
+                        ggml_vec_swiglu_f32(sub, dst_col + off, g_buf[0], u_buf[0]);
+                    }
+                    continue;
+                }
+
+                const void * vy_ptrs[4];
+                float *      s_ptrs[4];
+                float *      g_ptrs[4] = { g_buf[0], g_buf[1], g_buf[2], g_buf[3] };
+                float *      u_ptrs[4] = { u_buf[0], u_buf[1], u_buf[2], u_buf[3] };
+                for (int m = 0; m < m_eff; ++m) {
+                    const struct mmid_row_mapping rm = matrix_rows[(size_t) cur_a * (size_t) ne12 + (size_t) (ir1 + m)];
+                    const int64_t i11 = rm.i1 % ne11;
+                    const int64_t i12 = rm.i2;
+                    vy_ptrs[m] = (const char *) wdata + ((size_t) i11 * nbw1 + (size_t) i12 * nbw2);
+                    s_ptrs[m]  = (float *) ((char *) glu_dst->data + ((size_t) rm.i1 * nb1 + (size_t) i12 * nb2)) + row_start;
+                }
+
+                for (int off = 0; off < row_count; off += SUB_MAX) {
+                    const int sub = (row_count - off < SUB_MAX) ? (row_count - off) : SUB_MAX;
+                    const char * g_rows = gate_cur + ACT::row_offset(ne00, nb01_g, row_start + off);
+                    const char * u_rows = up_cur   + ACT::row_offset(ne00, nb01_u, row_start + off);
+                    rq_repack::gemm_ptrs(PARAM_TYPE, ne00, g_ptrs, g_rows, vy_ptrs, m_eff, sub);
+                    rq_repack::gemm_ptrs(PARAM_TYPE, ne00, u_ptrs, u_rows, vy_ptrs, m_eff, sub);
+                    for (int m = 0; m < m_eff; ++m) {
+                        ggml_vec_swiglu_f32(sub, s_ptrs[m] + off, g_buf[m], u_buf[m]);
+                    }
+                }
+            }
+            return true;
+        }
     }
 
     void forward_mul_mat_one_chunk(ggml_compute_params * params,

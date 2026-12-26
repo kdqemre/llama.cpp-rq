@@ -2795,8 +2795,63 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
 
+    // CPU-offloaded (özellikle CPU_REPACK) MoE katmanlarında uzman çıktılarının ağırlıklı
+    // toplamını CPU'da yaparak [n_embd, n_expert_used, n_tokens] yerine [n_embd, n_tokens]
+    // H2D aktarımı gönder (PCIe H2D trafiğini n_expert_used katı, Qwen4'te 8x azaltır).
+    // Normal CPU buffer'ında buft->device == NULL olabildiği için scheduler ile aynı
+    // ggml_backend_supports_buft + ggml_backend_supports_op + op_offload sorgusu kullanılır.
+    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    auto buft_resolves_to_cpu = [&](const ggml_tensor * w, const ggml_tensor * op_node) -> bool {
+        if (!w || !w->buffer || !sched || !backend_cpu || !op_node) {
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
+        const int n_be = ggml_backend_sched_get_n_backends(sched);
+        ggml_backend_t matched = nullptr;
+        for (int bi = 0; bi < n_be; ++bi) {
+            ggml_backend_t bk = ggml_backend_sched_get_backend(sched, bi);
+            if (ggml_backend_supports_buft(bk, buft) && ggml_backend_supports_op(bk, op_node)) {
+                matched = bk;
+                break;
+            }
+        }
+        if (matched != backend_cpu) {
+            return false;
+        }
+        if (cparams.op_offload && ggml_backend_buffer_is_host(w->buffer)) {
+            for (int bi = 0; bi < n_be; ++bi) {
+                ggml_backend_t bk = ggml_backend_sched_get_backend(sched, bi);
+                if (bk == backend_cpu) {
+                    break;
+                }
+                if (ggml_backend_supports_op(bk, op_node) && ggml_backend_offload_op(bk, op_node)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    const ggml_tensor * down_op = (experts && experts->op == GGML_OP_MUL && experts->src[0]) ? experts->src[0] : experts;
+    bool reduce_moe_on_cpu =
+        cache.slots == nullptr &&
+        sched != nullptr &&
+        backend_cpu != nullptr &&
+        ggml_backend_sched_get_n_backends(sched) > 1 &&
+        !weight_before_ffn &&
+        post_exp_norm == nullptr &&
+        n_expert_used_il > 1 &&
+        buft_resolves_to_cpu(down_exps, down_op);
+
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+        // Bias GPU'da kalmışsa CPU'ya zorlayıp büyük D2H oluşturma.
+        if (reduce_moe_on_cpu && !buft_resolves_to_cpu(down_exps_b, experts)) {
+            reduce_moe_on_cpu = false;
+        }
+        if (reduce_moe_on_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
+        }
         cb(experts, "ffn_moe_down_biased", il);
     }
 
@@ -2819,6 +2874,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
+        if (reduce_moe_on_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
+        }
         cb(experts, "ffn_moe_weighted", il);
     }
 
@@ -2832,7 +2890,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -2844,6 +2901,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     for (uint32_t i = 1; i < n_expert_used_il; ++i) {
         moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        if (reduce_moe_on_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, backend_cpu);
+        }
 
         ggml_build_forward_expand(gf, moe_out);
     }

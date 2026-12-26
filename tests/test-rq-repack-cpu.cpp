@@ -1004,6 +1004,168 @@ static void test_step6_cache_and_2d_dynamic(ggml_backend_t be, ggml_backend_buff
     ggml_backend_cpu_set_n_threads(be, 4);
 }
 
+// Adım 7 testi: (1) CPU_REPACK MUL_MAT_ID(up)+MUL_MAT_ID(gate)+SWIGLU_SPLIT füzyonu 0-ULP paritesi,
+// (2) CPU MOE_WEIGHTED_SUM (MUL + n_exp*VIEW + (n_exp-1)*ADD) füzyonu 0-ULP paritesi.
+static void test_step7_fusion_parity(ggml_backend_t be, ggml_backend_buffer_type_t repack_buft) {
+    std::printf("\n[step7: mmid_swiglu + moe_weighted_sum CPU fusion 0-ULP parity]\n");
+    ggml_backend_cpu_set_n_threads(be, 16);
+
+    // 1) MUL_MAT_ID(up) + MUL_MAT_ID(gate) + SWIGLU_SPLIT (füzyonlu vs output-flag ile füzyon-dışı)
+    const enum ggml_type act32_types[] = {
+        GGML_TYPE_RQ4, GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4
+    };
+    for (enum ggml_type type : act32_types) {
+        const int64_t k = 512, rows = 256, n_experts = 16, n_used = 8;
+        for (int64_t tokens : { (int64_t) 1, (int64_t) 7 }) {
+            const int64_t w_rows = rows * n_experts;
+            std::vector<float> wg = random_vec((size_t) (w_rows * k), 0x91000000u + (uint32_t) type * 19u + (uint32_t) tokens);
+            std::vector<float> wu = random_vec((size_t) (w_rows * k), 0x92000000u + (uint32_t) type * 23u + (uint32_t) tokens);
+            std::vector<float> x  = random_vec((size_t) (k * tokens), 0x93000000u + (uint32_t) tokens);
+            std::vector<int32_t> ids((size_t) (n_used * tokens));
+            for (int64_t tok = 0; tok < tokens; ++tok) {
+                for (int64_t e = 0; e < n_used; ++e) {
+                    int32_t id = (int32_t) ((tok * 5 + e * 3 + 1) % n_experts);
+                    if (tok == 0 && e == 0) id = -1;
+                    ids[(size_t) (tok * n_used + e)] = id;
+                }
+            }
+            std::vector<uint8_t> qg, qu;
+            if (!quantize_matrix(type, wg, w_rows, k, qg) || !quantize_matrix(type, wu, w_rows, k, qu)) continue;
+
+            auto run_mmid_glu = [&](bool allow_fusion, std::vector<float> & out) -> bool {
+                struct ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+                ggml_context * ctx = ggml_init(ip);
+                ggml_tensor * twg  = ggml_new_tensor_3d(ctx, type, k, rows, n_experts);
+                ggml_tensor * twu  = ggml_new_tensor_3d(ctx, type, k, rows, n_experts);
+                ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, tokens);
+                ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, tokens);
+                ggml_tensor * up   = ggml_mul_mat_id(ctx, twu, tx, tids);
+                ggml_tensor * gate = ggml_mul_mat_id(ctx, twg, tx, tids);
+                if (!allow_fusion) {
+                    // Çıkış bayrağı eklemek ggml_can_fuse_subgraph'ı kapatır -> füzyonsuz referans!
+                    ggml_set_output(up);
+                    ggml_set_output(gate);
+                }
+                ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+                ggml_cgraph * gf   = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, glu);
+
+                const size_t szg = ggml_backend_buft_get_alloc_size(repack_buft, twg);
+                const size_t szu = ggml_backend_buft_get_alloc_size(repack_buft, twu);
+                ggml_backend_buffer_t bwg = ggml_backend_buft_alloc_buffer(repack_buft, szg);
+                ggml_backend_buffer_t bwu = ggml_backend_buft_alloc_buffer(repack_buft, szu);
+                twg->buffer = bwg; twg->data = ggml_backend_buffer_get_base(bwg);
+                twu->buffer = bwu; twu->data = ggml_backend_buffer_get_base(bwu);
+                ggml_backend_buffer_init_tensor(bwg, twg);
+                ggml_backend_buffer_init_tensor(bwu, twu);
+
+                ggml_backend_buffer_t brest = ggml_backend_alloc_ctx_tensors(ctx, be);
+                ggml_backend_tensor_set(twg,  qg.data(),  0, qg.size());
+                ggml_backend_tensor_set(twu,  qu.data(),  0, qu.size());
+                ggml_backend_tensor_set(tx,   x.data(),   0, x.size() * sizeof(float));
+                ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
+
+                bool ok = (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+                out.resize((size_t) (rows * n_used * tokens));
+                ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
+
+                ggml_backend_buffer_free(brest);
+                ggml_backend_buffer_free(bwg);
+                ggml_backend_buffer_free(bwu);
+                ggml_free(ctx);
+                return ok;
+            };
+
+            std::vector<float> out_unfused, out_fused;
+            if (!run_mmid_glu(false, out_unfused) || !run_mmid_glu(true, out_fused)) {
+                fail("step7 mmid_swiglu compute failed");
+                continue;
+            }
+            const std::string label = std::string(ggml_type_name(type)) + " fused-mmid-swiglu tok=" + std::to_string(tokens);
+            bool exact = (out_unfused.size() == out_fused.size()) &&
+                         (std::memcmp(out_unfused.data(), out_fused.data(), out_fused.size() * sizeof(float)) == 0);
+            if (!exact) {
+                ++g_failures;
+                std::printf("  %-52s FAIL (not 0-ULP bit-exact!)\n", label.c_str());
+                report_compare(label, out_unfused, out_fused, 1e-12, 1e-12);
+            } else {
+                std::printf("  %-52s 0-ULP BIT-EXACT PASS\n", label.c_str());
+            }
+        }
+    }
+
+    // 2) MOE_WEIGHTED_SUM füzyonu (MUL + 8*VIEW + 7*ADD): füzyonlu vs çıkış-bayraklı füzyonsuz 0-ULP
+    for (int64_t tokens : { (int64_t) 1, (int64_t) 16 }) {
+        const int64_t n_embd = 2048, n_exp = 8;
+        std::vector<float> exp_in = random_vec((size_t) (n_embd * n_exp * tokens), 0x94000000u + (uint32_t) tokens);
+        std::vector<float> w_in   = random_vec((size_t) (n_exp * tokens),          0x95000000u + (uint32_t) tokens);
+
+        auto run_wsum = [&](bool allow_fusion, std::vector<float> & out) -> bool {
+            struct ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * texp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_exp, tokens);
+            ggml_tensor * tw   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_exp, tokens);
+            ggml_tensor * prod = ggml_mul(ctx, texp, tw);
+            if (!allow_fusion) {
+                ggml_set_output(prod);
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, prod);
+            ggml_tensor * views[8];
+            for (int e = 0; e < n_exp; ++e) {
+                views[e] = ggml_view_2d(ctx, prod, n_embd, tokens, prod->nb[2], (size_t) e * prod->nb[1]);
+                ggml_build_forward_expand(gf, views[e]);
+            }
+            ggml_tensor * acc = views[0];
+            for (int e = 1; e < n_exp; ++e) {
+                acc = ggml_add(ctx, acc, views[e]);
+                ggml_build_forward_expand(gf, acc);
+            }
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            ggml_backend_tensor_set(texp, exp_in.data(), 0, exp_in.size() * sizeof(float));
+            ggml_backend_tensor_set(tw,   w_in.data(),   0, w_in.size() * sizeof(float));
+
+            bool ok = (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            out.resize((size_t) (n_embd * tokens));
+            ggml_backend_tensor_get(acc, out.data(), 0, out.size() * sizeof(float));
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return ok;
+        };
+
+        std::vector<float> out_unfused, out_fused;
+        if (!run_wsum(false, out_unfused) || !run_wsum(true, out_fused)) {
+            fail("step7 moe_weighted_sum compute failed");
+            continue;
+        }
+        // GPU moe-weighted-reduction.cu (FMA) referansı ile 0-ULP + unfused MUL+ADD ile NMSE<1e-13
+        std::vector<float> ref_fma((size_t) (n_embd * tokens));
+        for (int64_t tok = 0; tok < tokens; ++tok) {
+            for (int64_t i = 0; i < n_embd; ++i) {
+                float acc = exp_in[(size_t) ((tok * n_exp + 0) * n_embd + i)] * w_in[(size_t) (tok * n_exp + 0)];
+                for (int e = 1; e < n_exp; ++e) {
+                    acc = std::fmaf(exp_in[(size_t) ((tok * n_exp + e) * n_embd + i)], w_in[(size_t) (tok * n_exp + e)], acc);
+                }
+                ref_fma[(size_t) (tok * n_embd + i)] = acc;
+            }
+        }
+        const std::string label = "moe_weighted_sum n_exp=8 tok=" + std::to_string(tokens);
+        bool exact_fma = (ref_fma.size() == out_fused.size()) &&
+                         (std::memcmp(ref_fma.data(), out_fused.data(), out_fused.size() * sizeof(float)) == 0);
+        if (!exact_fma) {
+            ++g_failures;
+            std::printf("  %-52s FAIL (not 0-ULP FMA exact!)\n", label.c_str());
+            report_compare(label, ref_fma, out_fused, 1e-12, 1e-12);
+        } else {
+            report_compare(label + " vs unfused", out_unfused, out_fused, 1e-12, 1e-5);
+        }
+    }
+
+    ggml_backend_cpu_set_n_threads(be, 4);
+}
+
 int main(void) {
     enable_rq_repack_env();
     const bool signs_ok = set_rq_test_signs();
@@ -1031,6 +1193,7 @@ int main(void) {
     test_act32_quantizer_parity();
     test_rq6_cpu_f32_ref_parity(be);
     test_step6_cache_and_2d_dynamic(be, repack_buft);
+    test_step7_fusion_parity(be, repack_buft);
 
     const struct {
         enum ggml_type type;

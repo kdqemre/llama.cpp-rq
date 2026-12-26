@@ -172,8 +172,10 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
 
 // GEMV/GEMM dağıtıcıları. vx karo-büyük paketlenmiş ağırlıklar, vy satır-büyük aktivasyonlardır.
 // gemv: s[x*8+j]; gemm: s[(row)*bs + x*8+j];
+// gemv_pair: aynı vy (act32) ile iki bağımsız ağırlık matrisini (ör. gate + up) tek geçişte hesaplar.
 // gemm_ptrs: MUL_MAT_ID için sıfır-kopya (act4/out4 memcpy'siz) gösterici dizisi GEMM'i.
 void gemv(enum ggml_type type, int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+void gemv_pair(enum ggml_type type, int n, float * s0, float * s1, const void * vx0, const void * vx1, const void * vy, int nc);
 void gemm(enum ggml_type type, int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
 void gemm_ptrs(enum ggml_type type, int n, float * const * s_ptrs, const void * vx, const void * const * vy_ptrs, int m_eff, int nc);
 
