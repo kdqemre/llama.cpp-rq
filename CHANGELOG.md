@@ -2,6 +2,39 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.6.5] - 2026-12-26
+
+### Added & Changed
+
+- **CPU-side MoE weighted-sum reduction & fused AVX2+FMA reduction (`src/llama-graph.cpp`, `ggml/src/ggml-cpu/ggml-cpu.c`):**
+  - Pinned `ffn_moe_weighted` (`MUL`) and `(k-1)` `ADD` reduction nodes to CPU when routed `down_exps` executes on CPU without `op_offload`, reducing PCIe H2D transfer by **8×** (`Qwen4-35B-A3B m20` `n=512`: `640 MB → 80 MB`) with safe plain-CPU `buft->device == NULL` and GPU-bias guards.
+  - Added single-pass 64 B-aligned parallel AVX2+FMA `ggml_compute_forward_moe_weighted_sum_fused` via `ggml_cpu_try_fuse_ops`, eliminating 7 barriers and intermediate DDR traffic with **0-ULP bit-exact parity** against GPU `moe-weighted-reduction.cu` (`fmaf`).
+- **Fused CPU `CPU_REPACK` `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SWIGLU_SPLIT` (`traits.h/.cpp`, `repack.cpp`, `rq-repack.h`, `rq-repack-kernels.cpp`):**
+  - Fused gate+up+SwiGLU for all 5 `act32` `CPU_REPACK` RQ types (`RQ2/RQ3/RQ4/RQ3P16/RQFP4`) with single `act32` quantization, single `ids` grouping, 5→2 barriers, zero intermediate DRAM traffic, single-pass `gemv_pair` (`rq_kernel_avx2_m1_pair`) for `M=1` decode, and `SUB_MAX=16` L1d-hot tiling for `M>=2` (**0-ULP bit-exact**).
+- **Concurrent GPU `Shared Expert` ‖ CPU `Routed Experts` overlap (`ggml.h`, `ggml-backend.cpp`, `llama-graph.h/.cpp`, `qwen4exp.cpp`, `qwen35moe.cpp`, `qwen3next.cpp`, `qwen2moe.cpp`, `deepseek2.cpp`):**
+  - Added `GGML_TENSOR_FLAG_SPLIT_BEFORE` and optional `build_shexp` scheduling inside `build_moe_ffn` so CPU-offloaded MoE layers launch GPU `shexp` asynchronously immediately after `router` while CPU runs routed experts in parallel. Full-GPU layers keep original ordering (**0 extra splits**).
+- **`llama_moe_cache` host-buffer fix & fast pure-FP32 AVX2+FMA non-repack `RQ4` (`llama-model-loader.cpp`, `quants.h`, `rq-repack-pack.cpp`, `rq-repack-kernels.cpp`, `ggml-cpu.c`):**
+  - Fixed `use_mmap && rq_keep_host` (`--moe-cache-mib` / `LLAMA_RQ_KEEP_HOST=1`) to select plain `CPU` instead of `CPU_REPACK` so `llama_moe_cache` activates cleanly on `RQ4` models without changing default `--repack` / `-lm auto` behavior.
+  - Added register-only AVX2 WHT-32 FP32 activation rotation (`ggml_rq4_rotate_f32_row`) and AVX2+FMA raw `block_rq4` dot kernel (`ggml_vec_dot_rq4_rot_f32`) with 8-block zero-false-sharing parallelization (**5×–11×** speedup on `--no-repack` / `mmap` / host-miss paths with pure FP32 accuracy).
+- **`--target-bpw` / `--target-size` / `--dkl-probe` full RQ integration & bug fixes (`src/llama-quant.cpp`):**
+  - Added all 7 RQ types (`RQ2`, `RQ3`, `RQ3P16`, `RQ4`, `RQFP4`, `RQ6`, `RQ8`) to the `--target-bpw` selection pool, bumped `BPW_STATE_MAGIC` (`BPW-V3`) and `PROBE_STATE_MAGIC` (`DKL-V2`), added RQ to `family_rank`, and fixed `--dkl-probe` scale calibration when `Q2_K` is excluded via `--target-exclude` (enabling pure-RQ `--dkl-probe` + `--target-bpw`).
+  - Moved `rq.signs.*` GGUF metadata writing after `target_bpw_type()` so `--target-bpw`/`--target-size` always bakes effective RQ sign masks into output GGUFs.
+  - Fixed literal `0x00` NUL byte in `pattern[32] = '\0';`.
+
+### Validation
+
+- `ctest -R 'test-rq|test-quantize-fns'`: **10/10 PASS** (including new `test_step7_fusion_parity` 10/10 0-ULP bit-exact + `moe_weighted_sum` FMA parity; strict `test-rq4-cuda` PASS; `t=1 == t=16` deterministic).
+- **Cumulative `Qwen4-35B-A3B RQ4_K_L` vs `rq-v1.6.4` (real-prompt A-B-B-A, 2 modes, MTP OFF):**
+  - **Quality (`--n-cpu-moe 20`):** 9-cell KLD/PPL (`EN/TR/OOD × b8,b16,b512`) **`+0.000000` dKLD (0-ULP bit-exact)**, 19-prompt **`14/19`**, `ag_fail = 0`, 100% `exact_text_match = 1`.
+  - **GPU-only (`--n-cpu-moe 0 -c 2048`):** long **`+2.29% pp` / `-0.27% tg`**, short **`+1.69% pp` / `+1.09% tg`**.
+  - **Hybrid (`--n-cpu-moe 20`, 3×ABBA):** long **`+6.48% pp` / `+4.58% tg`** (med `+6.19% / +4.86%`), short **`+0.55% pp` / `+6.51% tg`**, `-b 16 -ub 16` **`+6.75% pp` / `+7.80% tg`** (med `+7.31% / +10.07%`).
+  - **Non-repack `RQ4` (`--no-repack`):** `Qwen4 m20` **`7.34× pp / 5.81× tg`** (`9.2 → 53.6`, peak `62.4 tok/s`); `Qwen3.5-0.8B` **`7.70× / 3.01×`**; `SmolLM3-3B` **`11.17× / 6.90×`**.
+  - **Optional `--moe-cache-mib 2048` (`Qwen4 m20`, `-lm auto`):** decode **`+8.95%`** long / **`+13.33%`** short (peak **`86.2 tok/s`**).
+- **`--dkl-probe` + `--target-bpw` RQ (iso-BPW vs stock `RQ4_K_L`, held-out calibration):**
+  - `Qwen3.5-0.8B` (`5.0955 BPW`): pure-RQ **`-40.1%` avgKLD**, mixed K+RQ **`-52.8%` avgKLD**, `16/19`, `ag_fail = 0`, `rq.signs.*` verified.
+  - `SmolLM3-3B` (`5.1201 BPW`): pure-RQ **`-34.41%` avgKLD** (`19P 14→17`), mixed K+RQ **`-52.56%` avgKLD** (`19P 14→16`, hybrid `pp 5.2× / tg +13.3%`), `ag_fail = 0`.
+  - `Qwen4-35B-A3B-BF16` (912 tensors): pure-RQ `--target-bpw 4.80 --dry-run` PASS (`4.8000 BPW`).
+
 ## [rq-v1.6.4] - 2026-12-26
 
 ### Changed
