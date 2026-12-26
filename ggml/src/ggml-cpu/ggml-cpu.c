@@ -1320,7 +1320,77 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
+            const int64_t ir0_lim = MIN(iir0 + blck_0_split, ir0_end_split);
+            const int64_t ir1_lim = MIN(iir1 + blck_1, ir1_end);
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)) && !defined(GGML_CPU_GENERIC)
+            // Q8_0 / RQ8 stok dinamik yolu: prefill'de 2x4, decode'da 4x1 bit-kesin AVX2 mikro-çekirdek.
+            if (!params->use_ref && num_rows_per_vec_dot == 1 && dst->type == GGML_TYPE_F32 &&
+                (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_RQ8)) {
+                int64_t ir1 = iir1;
+                for (; ir1 + 3 < ir1_lim; ) {
+                    const int64_t i13 = (ir1 / (ne12 * ne1));
+                    const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+                    const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+                    if (i11 + 3 >= ne11) {
+                        break;
+                    }
+                    const int64_t i03 = i13 / r3;
+                    const int64_t i02 = i12 / r2;
+                    const char * src0_row = (const char *) src0->data + (i02 * nb02 + i03 * nb03);
+                    const char * src1_base = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    const void * y_ptrs[4] = {
+                        src1_base + 0 * src1_col_stride,
+                        src1_base + 1 * src1_col_stride,
+                        src1_base + 2 * src1_col_stride,
+                        src1_base + 3 * src1_col_stride,
+                    };
+                    float * d0 = (float *) ((char *) dst->data + ((i11 + 0) * nb1 + i12 * nb2 + i13 * nb3));
+                    float * d1 = (float *) ((char *) dst->data + ((i11 + 1) * nb1 + i12 * nb2 + i13 * nb3));
+                    float * d2 = (float *) ((char *) dst->data + ((i11 + 2) * nb1 + i12 * nb2 + i13 * nb3));
+                    float * d3 = (float *) ((char *) dst->data + ((i11 + 3) * nb1 + i12 * nb2 + i13 * nb3));
+
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 1 < ir0_lim; ir0 += 2) {
+                        float out2x4[8];
+                        ggml_vec_dot_q8_0_q8_0_2x4(ne00, out2x4, src0_row + ir0 * nb01, nb01, y_ptrs);
+                        d0[ir0 + 0] = out2x4[0]; d1[ir0 + 0] = out2x4[1]; d2[ir0 + 0] = out2x4[2]; d3[ir0 + 0] = out2x4[3];
+                        d0[ir0 + 1] = out2x4[4]; d1[ir0 + 1] = out2x4[5]; d2[ir0 + 1] = out2x4[6]; d3[ir0 + 1] = out2x4[7];
+                    }
+                    for (; ir0 < ir0_lim; ++ir0) {
+                        vec_dot(ne00, &d0[ir0], 0, src0_row + ir0 * nb01, 0, y_ptrs[0], 0, 1);
+                        vec_dot(ne00, &d1[ir0], 0, src0_row + ir0 * nb01, 0, y_ptrs[1], 0, 1);
+                        vec_dot(ne00, &d2[ir0], 0, src0_row + ir0 * nb01, 0, y_ptrs[2], 0, 1);
+                        vec_dot(ne00, &d3[ir0], 0, src0_row + ir0 * nb01, 0, y_ptrs[3], 0, 1);
+                    }
+                    ir1 += 4;
+                }
+                for (; ir1 < ir1_lim; ++ir1) {
+                    const int64_t i13 = (ir1 / (ne12 * ne1));
+                    const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+                    const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+                    const int64_t i03 = i13 / r3;
+                    const int64_t i02 = i12 / r2;
+                    const char * src0_row = (const char *) src0->data + (i02 * nb02 + i03 * nb03);
+                    const char * src1_col = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    float * dst_f = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 3 < ir0_lim; ir0 += 4) {
+                        ggml_vec_dot_q8_0_q8_0_4x1(ne00, &dst_f[ir0], src0_row + ir0 * nb01, nb01, src1_col);
+                    }
+                    for (; ir0 < ir0_lim; ++ir0) {
+                        vec_dot(ne00, &dst_f[ir0], 0, src0_row + ir0 * nb01, 0, src1_col, 0, 1);
+                    }
+                }
+                continue;
+            }
+#endif
+            for (int64_t ir1 = iir1; ir1 < ir1_lim; ir1 += num_rows_per_vec_dot) {
                 const int64_t i13 = (ir1 / (ne12 * ne1));
                 const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
                 const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
@@ -1349,11 +1419,11 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
+                for (int64_t ir0 = iir0; ir0 < ir0_lim; ++ir0) {
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
-                const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
+                const int64_t n = ir0_lim - iir0;
                 if (dst->type == GGML_TYPE_F32) {
                     float * dst0 = (float *) dst_col + iir0;
                     ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
@@ -1702,7 +1772,63 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+            const int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
+            const int64_t ir1_lim = MIN(iir1 + blck_1, ir1_end);
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)) && !defined(GGML_CPU_GENERIC)
+            // MoE Q8_0 / RQ8 stok dinamik yolu: 2x4 prefill ve 4x1 decode bit-kesin AVX2 mikro-çekirdek.
+            if (dst->type == GGML_TYPE_F32 && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_RQ8)) {
+                int64_t ir1 = iir1;
+                for (; ir1 + 3 < ir1_lim; ir1 += 4) {
+                    const void * y_ptrs[4];
+                    float * d_ptrs[4];
+                    for (int m = 0; m < 4; ++m) {
+                        struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + m);
+                        const int id = rm.i1;
+                        const int64_t i11 = id % ne11;
+                        const int64_t i12 = rm.i2;
+                        y_ptrs[m] = (const char *) wdata +
+                            (src1_cont || src1->type != vec_dot_type
+                            ? (i11      + i12*ne11)*row_size
+                            : (i11*nb11 + i12*nb12));
+                        d_ptrs[m] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
+                    }
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 1 < ir0_lim; ir0 += 2) {
+                        float out2x4[8];
+                        ggml_vec_dot_q8_0_q8_0_2x4(ne00, out2x4, src0_cur + ir0*nb01, nb01, y_ptrs);
+                        d_ptrs[0][ir0 + 0] = out2x4[0]; d_ptrs[1][ir0 + 0] = out2x4[1];
+                        d_ptrs[2][ir0 + 0] = out2x4[2]; d_ptrs[3][ir0 + 0] = out2x4[3];
+                        d_ptrs[0][ir0 + 1] = out2x4[4]; d_ptrs[1][ir0 + 1] = out2x4[5];
+                        d_ptrs[2][ir0 + 1] = out2x4[6]; d_ptrs[3][ir0 + 1] = out2x4[7];
+                    }
+                    for (; ir0 < ir0_lim; ++ir0) {
+                        for (int m = 0; m < 4; ++m) {
+                            vec_dot(ne00, &d_ptrs[m][ir0], 0, src0_cur + ir0*nb01, 0, y_ptrs[m], 0, 1);
+                        }
+                    }
+                }
+                for (; ir1 < ir1_lim; ++ir1) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                    const int id       = row_mapping.i1;
+                    const int64_t  i11 = id % ne11;
+                    const int64_t  i12 = row_mapping.i2;
+                    const char * src1_col = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11      + i12*ne11)*row_size
+                        : (i11*nb11 + i12*nb12));
+                    float * dst_f = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 3 < ir0_lim; ir0 += 4) {
+                        ggml_vec_dot_q8_0_q8_0_4x1(ne00, &dst_f[ir0], src0_cur + ir0*nb01, nb01, src1_col);
+                    }
+                    for (; ir0 < ir0_lim; ++ir0) {
+                        vec_dot(ne00, &dst_f[ir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                    }
+                }
+                continue;
+            }
+#endif
+            for (int64_t ir1 = iir1; ir1 < ir1_lim; ++ir1) {
                 const int64_t _i12 = ir1; // logical row index for this expert
 
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
@@ -1725,11 +1851,11 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                for (int64_t ir0 = iir0; ir0 < ir0_lim; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
-                from_float_dst(tmp, dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
+                from_float_dst(tmp, dst_col + iir0*nb0, ir0_lim - iir0);
             }
         }
     }
@@ -1939,8 +2065,9 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        // tiled takes over if profitable for this expert (see tiled.h);
+        // P/E-çekirdek dinamik iş çalma için uzman başına atomik sayaç geçirilir.
+        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch, (void *) (atomic_current_chunk + cur_a))) {
             continue;
         }
 

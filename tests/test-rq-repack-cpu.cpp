@@ -184,12 +184,18 @@ static void ref_quantize_act32_block(const float * x, rq_repack::act32 * out, bo
         out->q_lo[j] = (int8_t) q;
         sum_lo[j >> 4] += q;
     }
-    out->d_hi = d_hi;
-    out->d_lo = d_lo;
-    out->sum_hi[0] = sum_hi[0];
-    out->sum_hi[1] = sum_hi[1];
-    out->sum_lo[0] = sum_lo[0];
-    out->sum_lo[1] = sum_lo[1];
+    out->d_hi         = d_hi;
+    out->d_lo         = d_lo;
+    out->bsum_half[0] = fused_residual
+        ? std::fmaf(d_hi, (float) sum_hi[0], d_lo * (float) sum_lo[0])
+        : (d_hi * (float) sum_hi[0] + d_lo * (float) sum_lo[0]);
+    out->bsum_half[1] = fused_residual
+        ? std::fmaf(d_hi, (float) sum_hi[1], d_lo * (float) sum_lo[1])
+        : (d_hi * (float) sum_hi[1] + d_lo * (float) sum_lo[1]);
+    out->bsum_full    = fused_residual
+        ? std::fmaf(d_hi, (float) (sum_hi[0] + sum_hi[1]), d_lo * (float) (sum_lo[0] + sum_lo[1]))
+        : (d_hi * (float) (sum_hi[0] + sum_hi[1]) + d_lo * (float) (sum_lo[0] + sum_lo[1]));
+    out->_pad         = 0.0f;
 }
 
 static bool act32_equal(const rq_repack::act32 & a, const rq_repack::act32 & b) {
@@ -197,10 +203,9 @@ static bool act32_equal(const rq_repack::act32 & a, const rq_repack::act32 & b) 
            a.d_lo == b.d_lo &&
            std::memcmp(a.q_hi, b.q_hi, sizeof(a.q_hi)) == 0 &&
            std::memcmp(a.q_lo, b.q_lo, sizeof(a.q_lo)) == 0 &&
-           a.sum_hi[0] == b.sum_hi[0] &&
-           a.sum_hi[1] == b.sum_hi[1] &&
-           a.sum_lo[0] == b.sum_lo[0] &&
-           a.sum_lo[1] == b.sum_lo[1];
+           a.bsum_half[0] == b.bsum_half[0] &&
+           a.bsum_half[1] == b.bsum_half[1] &&
+           a.bsum_full    == b.bsum_full;
 }
 
 static void test_act32_quantizer_parity() {
@@ -267,9 +272,11 @@ static size_t expected_packed_bytes(enum ggml_type type, int64_t rows, int64_t k
     const size_t row_tiles = (size_t) ((rows + 7) / 8);
     switch (type) {
         case GGML_TYPE_RQ2:
+            return row_tiles * (size_t) (k / 256) * sizeof(rq_repack::block_rq2x8);
         case GGML_TYPE_RQ3:
+            return row_tiles * (size_t) (k / 256) * sizeof(rq_repack::block_rq3x8);
         case GGML_TYPE_RQ4:
-            return row_tiles * (size_t) (k / 256) * sizeof(rq_repack::block_rq234x8);
+            return row_tiles * (size_t) (k / 256) * sizeof(rq_repack::block_rq4x8);
         case GGML_TYPE_RQ3P16:
             return row_tiles * (size_t) (k / 256) * sizeof(rq_repack::block_rq3p16x8);
         case GGML_TYPE_RQFP4:
@@ -891,6 +898,112 @@ static void test_rq6_cpu_f32_ref_parity(ggml_backend_t be) {
     }
 }
 
+// Adım 6: act32 önbellek isabeti (aynı grafik içinde 2 ardışık MUL_MAT),
+// aynı tamponda farklı veriyle 2. graph_compute çağrısında stale-hit koruması,
+// ve 16-iş-parçacıklı MoE decode 2D dinamik iş bölümü + gemm_ptrs doğrulaması.
+static void test_step6_cache_and_2d_dynamic(ggml_backend_t be, ggml_backend_buffer_type_t repack_buft) {
+    // 1) act32 önbelleği + 2-geçişli stale-hit koruması (RQ4 ve RQ2 üzerinde)
+    const enum ggml_type cache_types[] = { GGML_TYPE_RQ4, GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4 };
+    for (enum ggml_type type : cache_types) {
+        const int64_t k = 512, rows = 64;
+        for (int64_t tokens : { (int64_t) 1, (int64_t) 6 }) {
+            std::vector<float> w1 = random_vec((size_t) (rows * k), 0x71000000u + (uint32_t) type * 13u + (uint32_t) tokens);
+            std::vector<float> w2 = random_vec((size_t) (rows * k), 0x72000000u + (uint32_t) type * 13u + (uint32_t) tokens);
+            std::vector<float> x1 = random_vec((size_t) (k * tokens), 0x73000000u + (uint32_t) tokens);
+            std::vector<float> x2 = random_vec((size_t) (k * tokens), 0x74000000u + (uint32_t) tokens);
+            std::vector<uint8_t> q1, q2;
+            if (!quantize_matrix(type, w1, rows, k, q1)) return;
+            if (!quantize_matrix(type, w2, rows, k, q2)) return;
+
+            auto run_two_pass = [&](bool use_repack, std::vector<float> & pass1, std::vector<float> & pass2) -> bool {
+                struct ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
+                ggml_context * ctx = ggml_init(ip);
+                ggml_tensor * tw1 = ggml_new_tensor_2d(ctx, type, k, rows);
+                ggml_tensor * tw2 = ggml_new_tensor_2d(ctx, type, k, rows);
+                ggml_tensor * tx  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, tokens);
+                ggml_tensor * y1  = ggml_mul_mat(ctx, tw1, tx);
+                ggml_tensor * y2  = ggml_mul_mat(ctx, tw2, tx);
+                ggml_tensor * out = ggml_add(ctx, y1, y2);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+
+                ggml_backend_buffer_t bw1 = nullptr, bw2 = nullptr;
+                if (use_repack) {
+                    const size_t sz1 = ggml_backend_buft_get_alloc_size(repack_buft, tw1);
+                    const size_t sz2 = ggml_backend_buft_get_alloc_size(repack_buft, tw2);
+                    bw1 = ggml_backend_buft_alloc_buffer(repack_buft, sz1);
+                    bw2 = ggml_backend_buft_alloc_buffer(repack_buft, sz2);
+                    tw1->buffer = bw1; tw1->data = ggml_backend_buffer_get_base(bw1);
+                    tw2->buffer = bw2; tw2->data = ggml_backend_buffer_get_base(bw2);
+                    ggml_backend_buffer_init_tensor(bw1, tw1);
+                    ggml_backend_buffer_init_tensor(bw2, tw2);
+                }
+                ggml_backend_buffer_t brest = ggml_backend_alloc_ctx_tensors(ctx, be);
+                ggml_backend_tensor_set(tw1, q1.data(), 0, q1.size());
+                ggml_backend_tensor_set(tw2, q2.data(), 0, q2.size());
+
+                // 1. geçiş (x1 ile -> y1 miss, y2 hit)
+                ggml_backend_tensor_set(tx, x1.data(), 0, x1.size() * sizeof(float));
+                bool ok = (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+                pass1.resize((size_t) (rows * tokens));
+                ggml_backend_tensor_get(out, pass1.data(), 0, pass1.size() * sizeof(float));
+
+                // 2. geçiş: AYNI tx tamponuna FARKLI x2 verisi yazılır -> yeni jenerasyon stale-hit engellemeli!
+                ggml_backend_tensor_set(tx, x2.data(), 0, x2.size() * sizeof(float));
+                ok = ok && (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+                pass2.resize((size_t) (rows * tokens));
+                ggml_backend_tensor_get(out, pass2.data(), 0, pass2.size() * sizeof(float));
+
+                ggml_backend_buffer_free(brest);
+                if (bw1) ggml_backend_buffer_free(bw1);
+                if (bw2) ggml_backend_buffer_free(bw2);
+                ggml_free(ctx);
+                return ok;
+            };
+
+            std::vector<float> ref1, ref2, rep1, rep2;
+            if (!run_two_pass(false, ref1, ref2) || !run_two_pass(true, rep1, rep2)) {
+                fail("step6 cache 2-pass compute failed");
+                continue;
+            }
+            const std::string base = std::string(ggml_type_name(type)) + " act32-cache tok=" + std::to_string(tokens);
+            report_compare(base + " pass1", ref1, rep1, nmse_tol_for(type), max_rel_tol_for(type));
+            report_compare(base + " pass2(stale-guard)", ref2, rep2, nmse_tol_for(type), max_rel_tol_for(type));
+        }
+    }
+
+    // 2) 16-iş-parçacıklı MoE decode 2D dinamik iş bölümü + gemm_ptrs (m_eff=1,2,3,4) + id=-1
+    ggml_backend_cpu_set_n_threads(be, 16);
+    const enum ggml_type moe_types[] = { GGML_TYPE_RQ4, GGML_TYPE_RQ2, GGML_TYPE_RQ3, GGML_TYPE_RQ3P16, GGML_TYPE_RQFP4, GGML_TYPE_RQ8 };
+    for (enum ggml_type type : moe_types) {
+        const int64_t k = 512, rows = 256, n_experts = 16, n_used = 8;
+        for (int64_t tokens : { (int64_t) 1, (int64_t) 7 }) {
+            const int64_t w_rows = rows * n_experts;
+            std::vector<float> w = random_vec((size_t) (w_rows * k), 0x81000000u + (uint32_t) type * 17u + (uint32_t) tokens);
+            std::vector<float> x = random_vec((size_t) (k * n_used * tokens), 0x82000000u + (uint32_t) tokens);
+            std::vector<int32_t> ids((size_t) (n_used * tokens));
+            for (int64_t tok = 0; tok < tokens; ++tok) {
+                for (int64_t e = 0; e < n_used; ++e) {
+                    int32_t id = (int32_t) ((tok * 3 + e * 2) % n_experts);
+                    if (tok == 0 && e == 0) id = -1; // -1 yuva sıfırlama kontrolü
+                    ids[(size_t) (tok * n_used + e)] = id;
+                }
+            }
+            std::vector<uint8_t> q;
+            if (!quantize_matrix(type, w, w_rows, k, q)) continue;
+            std::vector<float> out_ref, out_rep;
+            std::string err;
+            const std::string label = std::string(ggml_type_name(type)) + " 2D-dyn-MoE nth=16 tok=" + std::to_string(tokens);
+            if (!compute_pair(be, repack_buft, type, k, rows, tokens, n_used, n_experts, q, x, ids, out_ref, out_rep, err)) {
+                fail(label + ": " + err);
+                continue;
+            }
+            report_compare(label, out_ref, out_rep, nmse_tol_for(type), max_rel_tol_for(type));
+        }
+    }
+    ggml_backend_cpu_set_n_threads(be, 4);
+}
+
 int main(void) {
     enable_rq_repack_env();
     const bool signs_ok = set_rq_test_signs();
@@ -917,6 +1030,7 @@ int main(void) {
 
     test_act32_quantizer_parity();
     test_rq6_cpu_f32_ref_parity(be);
+    test_step6_cache_and_2d_dynamic(be, repack_buft);
 
     const struct {
         enum ggml_type type;

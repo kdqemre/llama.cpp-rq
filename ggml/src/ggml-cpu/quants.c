@@ -55,15 +55,79 @@ void quantize_row_q8_0_generic(const float * GGML_RESTRICT x, void * GGML_RESTRI
     quantize_row_q8_0_ref(x, y, k);
 }
 
+extern const float * rq4_signs_ptr(void);
+
+#if defined(__AVX2__)
+// 8 elemanlık WHT kelebeği (step=1, 2, 4): add/sub/blend ile skaler referansa bit-eşit.
+static inline __m256 rq_wht8_bitexact_avx2(__m256 v) {
+    __m256 s = _mm256_permute_ps(v, 0xB1);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xAA);
+    s = _mm256_permute_ps(v, 0x4E);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xCC);
+    s = _mm256_permute2f128_ps(v, v, 0x01);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xF0);
+    return v;
+}
+#endif
+
+// Kaynaştırılmış AVX2 WHT-32 + Q8_0 nicemleyici (RQ8 için sıfır yığın geçişi).
 void quantize_row_q8_0_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK8_0;
     GGML_ASSERT(k % qk == 0);
-    float signs[32];
-    if (!ggml_rq_get_signs(GGML_TYPE_RQ4, signs)) {
-        memset(signs, 0, sizeof(signs));
-    }
-    float tmp[qk];
     const int64_t nb = k / qk;
+    const float * signs = rq4_signs_ptr();
+#if defined(__AVX2__)
+    block_q8_0 * GGML_RESTRICT out = (block_q8_0 *) y;
+    const __m256 s0      = _mm256_loadu_ps(signs +  0);
+    const __m256 s1      = _mm256_loadu_ps(signs +  8);
+    const __m256 s2      = _mm256_loadu_ps(signs + 16);
+    const __m256 s3      = _mm256_loadu_ps(signs + 24);
+    const __m256 vnorm   = _mm256_set1_ps(0.1767766952966369f);
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256i perm   = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * qk;
+        __m256 v0 = rq_wht8_bitexact_avx2(_mm256_mul_ps(_mm256_loadu_ps(xb +  0), s0));
+        __m256 v1 = rq_wht8_bitexact_avx2(_mm256_mul_ps(_mm256_loadu_ps(xb +  8), s1));
+        __m256 v2 = rq_wht8_bitexact_avx2(_mm256_mul_ps(_mm256_loadu_ps(xb + 16), s2));
+        __m256 v3 = rq_wht8_bitexact_avx2(_mm256_mul_ps(_mm256_loadu_ps(xb + 24), s3));
+
+        const __m256 w0 = _mm256_add_ps(v0, v1);
+        const __m256 w1 = _mm256_sub_ps(v0, v1);
+        const __m256 w2 = _mm256_add_ps(v2, v3);
+        const __m256 w3 = _mm256_sub_ps(v2, v3);
+
+        __m256 r0 = _mm256_mul_ps(_mm256_add_ps(w0, w2), vnorm);
+        __m256 r1 = _mm256_mul_ps(_mm256_add_ps(w1, w3), vnorm);
+        __m256 r2 = _mm256_mul_ps(_mm256_sub_ps(w0, w2), vnorm);
+        __m256 r3 = _mm256_mul_ps(_mm256_sub_ps(w1, w3), vnorm);
+
+        __m256 maxAbs = _mm256_max_ps(_mm256_andnot_ps(signbit, r0), _mm256_andnot_ps(signbit, r1));
+        maxAbs = _mm256_max_ps(maxAbs, _mm256_max_ps(_mm256_andnot_ps(signbit, r2), _mm256_andnot_ps(signbit, r3)));
+        __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+        max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+        max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
+        const float maxScalar = _mm_cvtss_f32(max4);
+
+        const float d = maxScalar / 127.0f;
+        out[ib].d = GGML_CPU_FP32_TO_FP16(d);
+        const float id = (maxScalar != 0.0f) ? 127.0f / maxScalar : 0.0f;
+        const __m256 mul = _mm256_set1_ps(id);
+
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(r0, mul), _MM_ROUND_NEAREST));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(r1, mul), _MM_ROUND_NEAREST));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(r2, mul), _MM_ROUND_NEAREST));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(r3, mul), _MM_ROUND_NEAREST));
+
+        i0 = _mm256_packs_epi32(i0, i1);
+        i2 = _mm256_packs_epi32(i2, i3);
+        i0 = _mm256_packs_epi16(i0, i2);
+        i0 = _mm256_permutevar8x32_epi32(i0, perm);
+        _mm256_storeu_si256((__m256i *) out[ib].qs, i0);
+    }
+#else
+    float tmp[qk];
     for (int64_t ib = 0; ib < nb; ++ib) {
         for (int i = 0; i < qk; ++i) {
             tmp[i] = x[ib*qk + i] * signs[i];
@@ -84,6 +148,7 @@ void quantize_row_q8_0_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y
         }
         quantize_row_q8_0(tmp, (char *) y + ib * sizeof(block_q8_0), qk);
     }
+#endif
 }
 
 void quantize_row_q8_1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
@@ -187,16 +252,19 @@ static inline __m256 rq6_wht8_avx2(__m256 v) {
 #endif
 
 #if defined(__AVX2__)
-static inline void rq6_q8_K_block_avx2(const float * GGML_RESTRICT src, const float * sn, block_q8_K * GGML_RESTRICT out) {
+static inline void rq6_q8_K_block_avx2(
+        const float * GGML_RESTRICT src,
+        __m256 sn0, __m256 sn1, __m256 sn2, __m256 sn3,
+        block_q8_K * GGML_RESTRICT out) {
     float rot[QK_K] __attribute__((aligned(32)));
     __m256 amaxv = _mm256_setzero_ps();
     __m256 maxvv = _mm256_setzero_ps();
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     for (int g = 0; g < QK_K; g += 32) {
-        __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(src + g +  0), _mm256_loadu_ps(sn +  0));
-        __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(src + g +  8), _mm256_loadu_ps(sn +  8));
-        __m256 v2 = _mm256_mul_ps(_mm256_loadu_ps(src + g + 16), _mm256_loadu_ps(sn + 16));
-        __m256 v3 = _mm256_mul_ps(_mm256_loadu_ps(src + g + 24), _mm256_loadu_ps(sn + 24));
+        __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(src + g +  0), sn0);
+        __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(src + g +  8), sn1);
+        __m256 v2 = _mm256_mul_ps(_mm256_loadu_ps(src + g + 16), sn2);
+        __m256 v3 = _mm256_mul_ps(_mm256_loadu_ps(src + g + 24), sn3);
         v0 = rq6_wht8_avx2(v0);
         v1 = rq6_wht8_avx2(v1);
         v2 = rq6_wht8_avx2(v2);
@@ -264,8 +332,13 @@ static inline void rq6_q8_K_block_avx2(const float * GGML_RESTRICT src, const fl
         const __m256i p16 = _mm256_maddubs_epi16(ones8, qv);
         __m128i lo = _mm256_castsi256_si128(p16);
         __m128i hi = _mm256_extracti128_si256(p16, 1);
-        lo = _mm_hadd_epi16(_mm_hadd_epi16(_mm_hadd_epi16(lo, lo), _mm_hadd_epi16(lo, lo)), _mm_hadd_epi16(_mm_hadd_epi16(lo, lo), _mm_hadd_epi16(lo, lo)));
-        hi = _mm_hadd_epi16(_mm_hadd_epi16(_mm_hadd_epi16(hi, hi), _mm_hadd_epi16(hi, hi)), _mm_hadd_epi16(_mm_hadd_epi16(hi, hi), _mm_hadd_epi16(hi, hi)));
+        // 8x16-bit yatay toplam için 3 hadd yeterlidir (önceki 7x gereksiz zincir kaldırıldı).
+        lo = _mm_hadd_epi16(lo, lo);
+        lo = _mm_hadd_epi16(lo, lo);
+        lo = _mm_hadd_epi16(lo, lo);
+        hi = _mm_hadd_epi16(hi, hi);
+        hi = _mm_hadd_epi16(hi, hi);
+        hi = _mm_hadd_epi16(hi, hi);
         out->bsums[g / 16 + 0] = (int16_t) _mm_extract_epi16(lo, 0);
         out->bsums[g / 16 + 1] = (int16_t) _mm_extract_epi16(hi, 0);
     }
@@ -276,24 +349,21 @@ static inline void rq6_q8_K_block_avx2(const float * GGML_RESTRICT src, const fl
 void quantize_row_q8_K_rq6_rot(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const float * signs = rq6_signs_ptr();
-    static float sn[32] __attribute__((aligned(32)));
-    static int sn_state = 0;
-    if (__atomic_load_n(&sn_state, __ATOMIC_ACQUIRE) != 2) {
-        int expected = 0;
-        if (__atomic_compare_exchange_n(&sn_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            for (int i = 0; i < 32; ++i) sn[i] = signs[i] * 0.17677669529663689f;
-            __atomic_store_n(&sn_state, 2, __ATOMIC_RELEASE);
-        } else {
-            while (__atomic_load_n(&sn_state, __ATOMIC_ACQUIRE) != 2) {}
-        }
-    }
     const int64_t nb = k / QK_K;
+#if defined(__AVX2__)
+    // İşaret maskesi dinamik olabildiğinden her çağrıda 4 YMM yazmacında hazırlanır (sıfır yığın geçişi).
+    const __m256 vnorm = _mm256_set1_ps(0.17677669529663689f);
+    const __m256 sn0   = _mm256_mul_ps(_mm256_loadu_ps(signs +  0), vnorm);
+    const __m256 sn1   = _mm256_mul_ps(_mm256_loadu_ps(signs +  8), vnorm);
+    const __m256 sn2   = _mm256_mul_ps(_mm256_loadu_ps(signs + 16), vnorm);
+    const __m256 sn3   = _mm256_mul_ps(_mm256_loadu_ps(signs + 24), vnorm);
     for (int64_t ib = 0; ib < nb; ++ib) {
         const float * src = x + ib * QK_K;
-#if defined(__AVX2__)
-        // AVX2 yolunda WHT-32 ve Q8_K nicemleme tek geçişte yapılır; ölü ikinci AVX2 dalı kaldırıldı.
-        rq6_q8_K_block_avx2(src, sn, (block_q8_K *) ((char *) y + ib * sizeof(block_q8_K)));
+        rq6_q8_K_block_avx2(src, sn0, sn1, sn2, sn3, (block_q8_K *) ((char *) y + ib * sizeof(block_q8_K)));
+    }
 #else
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * src = x + ib * QK_K;
         float rot[QK_K];
         for (int g = 0; g < QK_K; g += 32) {
             float * v = rot + g;
@@ -316,8 +386,8 @@ void quantize_row_q8_K_rq6_rot(const float * GGML_RESTRICT x, void * GGML_RESTRI
             }
         }
         quantize_row_q8_K(rot, (char *) y + ib * sizeof(block_q8_K), QK_K);
-#endif
     }
+#endif
 }
 
 //===================================== Dot products =================================

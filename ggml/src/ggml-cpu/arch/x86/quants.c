@@ -1502,6 +1502,124 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+// Q8_0 / RQ8 decode (4 ağırlık satırı x 1 aktivasyon satırı): aktivasyonu 1 kez yükler,
+// 4 bağımsız FMA zinciriyle tek-akümülatör bağımlılık gecikmesini ortadan kaldırır (bit-kesin).
+void ggml_vec_dot_q8_0_q8_0_4x1(int n, float * GGML_RESTRICT s4, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+    const int qk = QK8_0;
+    const int nb = n / qk;
+    assert(n % qk == 0);
+#if defined(__AVX2__)
+    const block_q8_0 * GGML_RESTRICT x0 = (const block_q8_0 *) ((const char *) vx + 0 * bx);
+    const block_q8_0 * GGML_RESTRICT x1 = (const block_q8_0 *) ((const char *) vx + 1 * bx);
+    const block_q8_0 * GGML_RESTRICT x2 = (const block_q8_0 *) ((const char *) vx + 2 * bx);
+    const block_q8_0 * GGML_RESTRICT x3 = (const block_q8_0 *) ((const char *) vx + 3 * bx);
+    const block_q8_0 * GGML_RESTRICT y  = (const block_q8_0 *) vy;
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        const __m256i qy = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+
+        const __m256 d0 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x0[ib].d) * dy);
+        const __m256 d1 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x1[ib].d) * dy);
+        const __m256 d2 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x2[ib].d) * dy);
+        const __m256 d3 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x3[ib].d) * dy);
+
+        const __m256i qx0 = _mm256_loadu_si256((const __m256i *) x0[ib].qs);
+        const __m256i qx1 = _mm256_loadu_si256((const __m256i *) x1[ib].qs);
+        const __m256i qx2 = _mm256_loadu_si256((const __m256i *) x2[ib].qs);
+        const __m256i qx3 = _mm256_loadu_si256((const __m256i *) x3[ib].qs);
+
+        acc0 = _mm256_fmadd_ps(d0, mul_sum_i8_pairs_float(qx0, qy), acc0);
+        acc1 = _mm256_fmadd_ps(d1, mul_sum_i8_pairs_float(qx1, qy), acc1);
+        acc2 = _mm256_fmadd_ps(d2, mul_sum_i8_pairs_float(qx2, qy), acc2);
+        acc3 = _mm256_fmadd_ps(d3, mul_sum_i8_pairs_float(qx3, qy), acc3);
+    }
+
+    s4[0] = hsum_float_8(acc0);
+    s4[1] = hsum_float_8(acc1);
+    s4[2] = hsum_float_8(acc2);
+    s4[3] = hsum_float_8(acc3);
+#else
+    UNUSED(nb);
+    for (int r = 0; r < 4; ++r) {
+        ggml_vec_dot_q8_0_q8_0(n, s4 + r, 0, (const char *) vx + (size_t) r * bx, 0, vy, 0, 1);
+    }
+#endif
+}
+
+// Q8_0 / RQ8 prefill (2 ağırlık satırı x 4 aktivasyon satırı): her ağırlık bloğu 1 kez
+// yüklenip 4 aktivasyon satırında yeniden kullanılır (4x daha az ağırlık trafiği, 0 spill, bit-kesin).
+// s2x4 düzeni: [r * 4 + m], r in {0,1}, m in {0..3}.
+void ggml_vec_dot_q8_0_q8_0_2x4(int n, float * GGML_RESTRICT s2x4, const void * GGML_RESTRICT vx, size_t bx, const void * const * vy4) {
+    const int qk = QK8_0;
+    const int nb = n / qk;
+    assert(n % qk == 0);
+#if defined(__AVX2__)
+    const block_q8_0 * GGML_RESTRICT x0 = (const block_q8_0 *) ((const char *) vx + 0 * bx);
+    const block_q8_0 * GGML_RESTRICT x1 = (const block_q8_0 *) ((const char *) vx + 1 * bx);
+    const block_q8_0 * GGML_RESTRICT y0 = (const block_q8_0 *) vy4[0];
+    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) vy4[1];
+    const block_q8_0 * GGML_RESTRICT y2 = (const block_q8_0 *) vy4[2];
+    const block_q8_0 * GGML_RESTRICT y3 = (const block_q8_0 *) vy4[3];
+
+    __m256 acc00 = _mm256_setzero_ps(), acc01 = _mm256_setzero_ps(), acc02 = _mm256_setzero_ps(), acc03 = _mm256_setzero_ps();
+    __m256 acc10 = _mm256_setzero_ps(), acc11 = _mm256_setzero_ps(), acc12 = _mm256_setzero_ps(), acc13 = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        // Sıfır YMM taşması için önce x0 (4 aktivasyon satırıyla), ardından x1 işlenir (<= 14 YMM).
+        {
+            const float dx0 = GGML_CPU_FP16_TO_FP32(x0[ib].d);
+            const __m256i qx0 = _mm256_loadu_si256((const __m256i *) x0[ib].qs);
+            const __m256i ax0 = _mm256_sign_epi8(qx0, qx0);
+
+            acc00 = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * GGML_CPU_FP16_TO_FP32(y0[ib].d)),
+                                    mul_sum_us8_pairs_float(ax0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y0[ib].qs), qx0)), acc00);
+            acc01 = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * GGML_CPU_FP16_TO_FP32(y1[ib].d)),
+                                    mul_sum_us8_pairs_float(ax0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y1[ib].qs), qx0)), acc01);
+            acc02 = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * GGML_CPU_FP16_TO_FP32(y2[ib].d)),
+                                    mul_sum_us8_pairs_float(ax0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y2[ib].qs), qx0)), acc02);
+            acc03 = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * GGML_CPU_FP16_TO_FP32(y3[ib].d)),
+                                    mul_sum_us8_pairs_float(ax0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y3[ib].qs), qx0)), acc03);
+        }
+        {
+            const float dx1 = GGML_CPU_FP16_TO_FP32(x1[ib].d);
+            const __m256i qx1 = _mm256_loadu_si256((const __m256i *) x1[ib].qs);
+            const __m256i ax1 = _mm256_sign_epi8(qx1, qx1);
+
+            acc10 = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * GGML_CPU_FP16_TO_FP32(y0[ib].d)),
+                                    mul_sum_us8_pairs_float(ax1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y0[ib].qs), qx1)), acc10);
+            acc11 = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * GGML_CPU_FP16_TO_FP32(y1[ib].d)),
+                                    mul_sum_us8_pairs_float(ax1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y1[ib].qs), qx1)), acc11);
+            acc12 = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * GGML_CPU_FP16_TO_FP32(y2[ib].d)),
+                                    mul_sum_us8_pairs_float(ax1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y2[ib].qs), qx1)), acc12);
+            acc13 = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * GGML_CPU_FP16_TO_FP32(y3[ib].d)),
+                                    mul_sum_us8_pairs_float(ax1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) y3[ib].qs), qx1)), acc13);
+        }
+    }
+
+    s2x4[0] = hsum_float_8(acc00);
+    s2x4[1] = hsum_float_8(acc01);
+    s2x4[2] = hsum_float_8(acc02);
+    s2x4[3] = hsum_float_8(acc03);
+    s2x4[4] = hsum_float_8(acc10);
+    s2x4[5] = hsum_float_8(acc11);
+    s2x4[6] = hsum_float_8(acc12);
+    s2x4[7] = hsum_float_8(acc13);
+#else
+    UNUSED(nb);
+    for (int r = 0; r < 2; ++r) {
+        for (int m = 0; m < 4; ++m) {
+            ggml_vec_dot_q8_0_q8_0(n, &s2x4[r * 4 + m], 0, (const char *) vx + (size_t) r * bx, 0, vy4[m], 0, 1);
+        }
+    }
+#endif
+}
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

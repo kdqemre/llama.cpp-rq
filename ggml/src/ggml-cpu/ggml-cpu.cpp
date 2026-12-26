@@ -159,18 +159,21 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
     GGML_UNUSED(backend);
 }
 
+#include <atomic>
+static std::atomic<uint64_t> g_rq6_cpu_act_generation{1};
+extern "C" uint64_t ggml_cpu_rq6_act_generation(void);
+extern "C" uint64_t ggml_cpu_rq6_act_generation(void) {
+    return g_rq6_cpu_act_generation.load(std::memory_order_acquire);
+}
+
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
+    // Plan API üzerinden çalışan grafiklerde de aktivasyon önbelleği jenerasyonunu ilerlet.
+    g_rq6_cpu_act_generation.fetch_add(1, std::memory_order_release);
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
     return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
 
     GGML_UNUSED(backend);
-}
-
-#include <atomic>
-static std::atomic<uint64_t> g_rq6_cpu_act_generation{1};
-extern "C" uint64_t ggml_cpu_rq6_act_generation(void) {
-    return g_rq6_cpu_act_generation.load(std::memory_order_acquire);
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {

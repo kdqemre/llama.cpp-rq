@@ -121,12 +121,30 @@ static inline uint8_t rq6_get_q(const block_rq6 & b, int i) {
 // Activation codecs
 // ---------------------------------------------------------------------------
 
-static inline void get_signs(enum ggml_type type, float signs[32]) {
+// Aktivasyon işaret yardımcıları (önbellek anahtarı ve kodlayıcılar için ortak).
+int rq_sign_slot(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_RQ2:    return 0;
+        case GGML_TYPE_RQ3:
+        case GGML_TYPE_RQ3P16: return 1;
+        case GGML_TYPE_RQ4:
+        case GGML_TYPE_RQFP4:
+        case GGML_TYPE_RQ8:    return 2;
+        case GGML_TYPE_RQ6:    return 3;
+        default:               return -1;
+    }
+}
+
+void get_effective_signs(enum ggml_type type, float signs[32]) {
     if (!ggml_rq_get_signs(type, signs)) {
         for (int i = 0; i < 32; ++i) {
             signs[i] = 1.0f;
         }
     }
+}
+
+static inline void get_signs(enum ggml_type type, float signs[32]) {
+    get_effective_signs(type, signs);
 }
 
 // Forward randomized Hadamard transform, identical arithmetic order to the
@@ -159,113 +177,141 @@ static inline int quantize_q8_value(float v, float id) {
 }
 
 #if defined(__AVX2__)
+// 8 elemanlık WHT kelebeği (step=1, 2, 4): add/sub/blend ile skaler rht_forward'a bit-eşit.
+static inline __m256 rq_wht8_avx2(__m256 v) {
+    __m256 s = _mm256_permute_ps(v, 0xB1);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xAA);
+    s = _mm256_permute_ps(v, 0x4E);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xCC);
+    s = _mm256_permute2f128_ps(v, v, 0x01);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xF0);
+    return v;
+}
+
 static inline __m256 rq_round_away(__m256 v) {
-    // Match scalar roundf() exactly: round to nearest integer, ties away from
-    // zero.  floor(|v| + 0.5) is not exact: adding 0.5 in FP32 can round a
-    // value just below a half-integer up to the next integer before floor().
-    const __m256 t     = _mm256_round_ps(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
-    const __m256 frac  = _mm256_sub_ps(v, t);
-    const __m256 pos   = _mm256_cmp_ps(frac, _mm256_set1_ps(0.5f), _CMP_GE_OQ);
-    const __m256 neg   = _mm256_cmp_ps(frac, _mm256_set1_ps(-0.5f), _CMP_LE_OQ);
-    const __m256 adj   = _mm256_add_ps(
-        _mm256_and_ps(pos,  _mm256_set1_ps(1.0f)),
-        _mm256_and_ps(neg,  _mm256_set1_ps(-1.0f)));
+    // Skaler roundf() ile birebir aynı: en yakın tamsayıya, yarımları sıfırdan uzağa yuvarlar.
+    const __m256 t    = _mm256_round_ps(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 frac = _mm256_sub_ps(v, t);
+    const __m256 pos  = _mm256_cmp_ps(frac, _mm256_set1_ps(0.5f), _CMP_GE_OQ);
+    const __m256 neg  = _mm256_cmp_ps(frac, _mm256_set1_ps(-0.5f), _CMP_LE_OQ);
+    const __m256 adj  = _mm256_add_ps(
+        _mm256_and_ps(pos, _mm256_set1_ps(1.0f)),
+        _mm256_and_ps(neg, _mm256_set1_ps(-1.0f)));
     return _mm256_add_ps(t, adj);
 }
 
-static inline float rq_max_abs32(const float * p) {
+static inline float rq_max_abs_4x8(__m256 r0, __m256 r1, __m256 r2, __m256 r3) {
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
-    __m256 m0 = _mm256_and_ps(_mm256_loadu_ps(p +  0), absmask);
-    __m256 m1 = _mm256_and_ps(_mm256_loadu_ps(p +  8), absmask);
-    __m256 m2 = _mm256_and_ps(_mm256_loadu_ps(p + 16), absmask);
-    __m256 m3 = _mm256_and_ps(_mm256_loadu_ps(p + 24), absmask);
-    m0 = _mm256_max_ps(m0, m1);
-    m2 = _mm256_max_ps(m2, m3);
+    __m256 m0 = _mm256_max_ps(_mm256_and_ps(r0, absmask), _mm256_and_ps(r1, absmask));
+    __m256 m2 = _mm256_max_ps(_mm256_and_ps(r2, absmask), _mm256_and_ps(r3, absmask));
     m0 = _mm256_max_ps(m0, m2);
     __m128 lo = _mm256_castps256_ps128(m0);
     __m128 hi = _mm256_extractf128_ps(m0, 1);
     lo = _mm_max_ps(lo, hi);
     lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
-    __m128 sh = _mm_shuffle_ps(lo, lo, 1);
-    lo = _mm_max_ss(lo, sh);
+    lo = _mm_max_ss(lo, _mm_shuffle_ps(lo, lo, 1));
     return _mm_cvtss_f32(lo);
 }
 
 static inline int32_t rq_hsum_i32(__m256i v) {
     __m128i lo = _mm256_castsi256_si128(v);
     __m128i hi = _mm256_extracti128_si256(v, 1);
-    __m128i s = _mm_add_epi32(lo, hi);
+    __m128i s  = _mm_add_epi32(lo, hi);
     s = _mm_hadd_epi32(s, s);
     s = _mm_hadd_epi32(s, s);
     return _mm_cvtsi128_si32(s);
 }
 
-static inline __m256i rq_quant8_avx2(const float * src, float id, float d, int8_t * qdst, float * residual) {
-    const __m256 v = _mm256_loadu_ps(src);
-    const __m256 s = _mm256_mul_ps(v, _mm256_set1_ps(id));
-    const __m256 r = rq_round_away(s);
+static inline __m256i rq_quant8_vec_avx2(__m256 v, __m256 vid, __m256i c127, __m256i cm127) {
+    const __m256 r = rq_round_away(_mm256_mul_ps(v, vid));
     __m256i q = _mm256_cvttps_epi32(r);
-    q = _mm256_min_epi32(q, _mm256_set1_epi32(127));
-    q = _mm256_max_epi32(q, _mm256_set1_epi32(-127));
-
-    const __m128i lo = _mm256_castsi256_si128(q);
-    const __m128i hi = _mm256_extracti128_si256(q, 1);
-    const __m128i p16 = _mm_packs_epi32(lo, hi);
-    const __m128i p8  = _mm_packs_epi16(p16, p16);
-    _mm_storel_epi64((__m128i *) qdst, p8);
-
-    if (residual != nullptr) {
-        const __m256 fq = _mm256_cvtepi32_ps(q);
-#if defined(__FMA__)
-        const __m256 res = _mm256_fnmadd_ps(_mm256_set1_ps(d), fq, v);
-#else
-        const __m256 res = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_set1_ps(d), fq));
-#endif
-        _mm256_storeu_ps(residual, res);
-    }
-    return q;
+    q = _mm256_min_epi32(q, c127);
+    return _mm256_max_epi32(q, cm127);
 }
 
-static inline void quantize_act32_block_avx2(const float * x, act32 * out) {
-    const float amax_hi = rq_max_abs32(x);
-    const float d_hi = amax_hi / 127.0f;
-    const float id_hi = d_hi != 0.0f ? 1.0f / d_hi : 0.0f;
+static inline __m256i rq_pack_4xi32_to_i8(__m256i q0, __m256i q1, __m256i q2, __m256i q3) {
+    const __m256i p01  = _mm256_packs_epi32(q0, q1);
+    const __m256i p23  = _mm256_packs_epi32(q2, q3);
+    const __m256i p8   = _mm256_packs_epi16(p01, p23);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    return _mm256_permutevar8x32_epi32(p8, perm);
+}
 
-    float res[32];
-    __m256i sh0 = _mm256_setzero_si256();
-    __m256i sh1 = _mm256_setzero_si256();
+// Kaynaştırılmış AVX2 WHT-32 + iki bileşenli act32 nicemleyici (sıfır yığın geçişi).
+// Normalizasyon (1/sqrt(32)) kelebeklerden SONRA uygulanarak skaler referansla 0-ULP eşitlik korunur.
+static inline void quantize_act32_block_fused_avx2(
+        const float * GGML_RESTRICT src,
+        __m256 s0, __m256 s1, __m256 s2, __m256 s3,
+        __m256 vnorm,
+        act32 * GGML_RESTRICT out) {
+    __m256 v0 = rq_wht8_avx2(_mm256_mul_ps(_mm256_loadu_ps(src +  0), s0));
+    __m256 v1 = rq_wht8_avx2(_mm256_mul_ps(_mm256_loadu_ps(src +  8), s1));
+    __m256 v2 = rq_wht8_avx2(_mm256_mul_ps(_mm256_loadu_ps(src + 16), s2));
+    __m256 v3 = rq_wht8_avx2(_mm256_mul_ps(_mm256_loadu_ps(src + 24), s3));
 
-    for (int j = 0; j < 32; j += 8) {
-        const __m256i q = rq_quant8_avx2(x + j, id_hi, d_hi, out->q_hi + j, res + j);
-        if (j < 16) sh0 = _mm256_add_epi32(sh0, q);
-        else        sh1 = _mm256_add_epi32(sh1, q);
-    }
+    const __m256 w0 = _mm256_add_ps(v0, v1);
+    const __m256 w1 = _mm256_sub_ps(v0, v1);
+    const __m256 w2 = _mm256_add_ps(v2, v3);
+    const __m256 w3 = _mm256_sub_ps(v2, v3);
 
-    const float amax_lo = rq_max_abs32(res);
-    const float d_lo = amax_lo / 127.0f;
-    const float id_lo = d_lo != 0.0f ? 1.0f / d_lo : 0.0f;
+    __m256 r0 = _mm256_mul_ps(_mm256_add_ps(w0, w2), vnorm);
+    __m256 r1 = _mm256_mul_ps(_mm256_add_ps(w1, w3), vnorm);
+    __m256 r2 = _mm256_mul_ps(_mm256_sub_ps(w0, w2), vnorm);
+    __m256 r3 = _mm256_mul_ps(_mm256_sub_ps(w1, w3), vnorm);
 
-    __m256i sl0 = _mm256_setzero_si256();
-    __m256i sl1 = _mm256_setzero_si256();
-    for (int j = 0; j < 32; j += 8) {
-        const __m256i q = rq_quant8_avx2(res + j, id_lo, d_lo, out->q_lo + j, nullptr);
-        if (j < 16) sl0 = _mm256_add_epi32(sl0, q);
-        else        sl1 = _mm256_add_epi32(sl1, q);
-    }
-    out->d_hi = d_hi;
-    out->d_lo = d_lo;
-    out->sum_hi[0] = rq_hsum_i32(sh0);
-    out->sum_hi[1] = rq_hsum_i32(sh1);
-    out->sum_lo[0] = rq_hsum_i32(sl0);
-    out->sum_lo[1] = rq_hsum_i32(sl1);
+    const float amax_hi = rq_max_abs_4x8(r0, r1, r2, r3);
+    const float d_hi    = amax_hi / 127.0f;
+    const float id_hi   = d_hi != 0.0f ? 1.0f / d_hi : 0.0f;
+    const __m256 vid_hi = _mm256_set1_ps(id_hi);
+    const __m256 vd_hi  = _mm256_set1_ps(d_hi);
+    const __m256i c127  = _mm256_set1_epi32(127);
+    const __m256i cm127 = _mm256_set1_epi32(-127);
+
+    const __m256i qh0 = rq_quant8_vec_avx2(r0, vid_hi, c127, cm127);
+    const __m256i qh1 = rq_quant8_vec_avx2(r1, vid_hi, c127, cm127);
+    const __m256i qh2 = rq_quant8_vec_avx2(r2, vid_hi, c127, cm127);
+    const __m256i qh3 = rq_quant8_vec_avx2(r3, vid_hi, c127, cm127);
+    _mm256_storeu_si256((__m256i *) out->q_hi, rq_pack_4xi32_to_i8(qh0, qh1, qh2, qh3));
+
+    const int32_t sum_hi0 = rq_hsum_i32(_mm256_add_epi32(qh0, qh1));
+    const int32_t sum_hi1 = rq_hsum_i32(_mm256_add_epi32(qh2, qh3));
+
+#if defined(__FMA__)
+    r0 = _mm256_fnmadd_ps(vd_hi, _mm256_cvtepi32_ps(qh0), r0);
+    r1 = _mm256_fnmadd_ps(vd_hi, _mm256_cvtepi32_ps(qh1), r1);
+    r2 = _mm256_fnmadd_ps(vd_hi, _mm256_cvtepi32_ps(qh2), r2);
+    r3 = _mm256_fnmadd_ps(vd_hi, _mm256_cvtepi32_ps(qh3), r3);
+#else
+    r0 = _mm256_sub_ps(r0, _mm256_mul_ps(vd_hi, _mm256_cvtepi32_ps(qh0)));
+    r1 = _mm256_sub_ps(r1, _mm256_mul_ps(vd_hi, _mm256_cvtepi32_ps(qh1)));
+    r2 = _mm256_sub_ps(r2, _mm256_mul_ps(vd_hi, _mm256_cvtepi32_ps(qh2)));
+    r3 = _mm256_sub_ps(r3, _mm256_mul_ps(vd_hi, _mm256_cvtepi32_ps(qh3)));
+#endif
+
+    const float amax_lo = rq_max_abs_4x8(r0, r1, r2, r3);
+    const float d_lo    = amax_lo / 127.0f;
+    const float id_lo   = d_lo != 0.0f ? 1.0f / d_lo : 0.0f;
+    const __m256 vid_lo = _mm256_set1_ps(id_lo);
+
+    const __m256i ql0 = rq_quant8_vec_avx2(r0, vid_lo, c127, cm127);
+    const __m256i ql1 = rq_quant8_vec_avx2(r1, vid_lo, c127, cm127);
+    const __m256i ql2 = rq_quant8_vec_avx2(r2, vid_lo, c127, cm127);
+    const __m256i ql3 = rq_quant8_vec_avx2(r3, vid_lo, c127, cm127);
+    _mm256_storeu_si256((__m256i *) out->q_lo, rq_pack_4xi32_to_i8(ql0, ql1, ql2, ql3));
+
+    const int32_t sum_lo0 = rq_hsum_i32(_mm256_add_epi32(ql0, ql1));
+    const int32_t sum_lo1 = rq_hsum_i32(_mm256_add_epi32(ql2, ql3));
+
+    out->d_hi         = d_hi;
+    out->d_lo         = d_lo;
+    out->bsum_half[0] = d_hi * (float) sum_hi0 + d_lo * (float) sum_lo0;
+    out->bsum_half[1] = d_hi * (float) sum_hi1 + d_lo * (float) sum_lo1;
+    out->bsum_full    = d_hi * (float) (sum_hi0 + sum_hi1) + d_lo * (float) (sum_lo0 + sum_lo1);
+    out->_pad         = 0.0f;
 }
 #endif
 
 static inline void quantize_act32_block(const float * x, act32 * out) {
-#if defined(__AVX2__)
-    quantize_act32_block_avx2(x, out);
-    return;
-#endif
     float amax_hi = 0.0f;
     for (int j = 0; j < 32; ++j) {
         const float a = fabsf(x[j]);
@@ -302,22 +348,35 @@ static inline void quantize_act32_block(const float * x, act32 * out) {
         sum_lo[j >> 4] += q;
     }
 
-    out->d_hi = d_hi;
-    out->d_lo = d_lo;
-    out->sum_hi[0] = sum_hi[0];
-    out->sum_hi[1] = sum_hi[1];
-    out->sum_lo[0] = sum_lo[0];
-    out->sum_lo[1] = sum_lo[1];
+    out->d_hi         = d_hi;
+    out->d_lo         = d_lo;
+    out->bsum_half[0] = d_hi * (float) sum_hi[0] + d_lo * (float) sum_lo[0];
+    out->bsum_half[1] = d_hi * (float) sum_hi[1] + d_lo * (float) sum_lo[1];
+    out->bsum_full    = d_hi * (float) (sum_hi[0] + sum_hi[1]) + d_lo * (float) (sum_lo[0] + sum_lo[1]);
+    out->_pad         = 0.0f;
 }
 
-static void quantize_act32_row_signs(const float * src, void * dst, int64_t k, const float signs[32]) {
-    act32 * out = (act32 *) dst;
-    const int64_t nb = k / 32;
-    for (int64_t ib = 0; ib < nb; ++ib) {
+static void quantize_act32_blocks_signs(const float * src, act32 * out, int64_t ib_start, int64_t ib_end, const float signs[32]) {
+#if defined(__AVX2__)
+    const __m256 s0    = _mm256_loadu_ps(signs +  0);
+    const __m256 s1    = _mm256_loadu_ps(signs +  8);
+    const __m256 s2    = _mm256_loadu_ps(signs + 16);
+    const __m256 s3    = _mm256_loadu_ps(signs + 24);
+    const __m256 vnorm = _mm256_set1_ps(1.0f / sqrtf(32.0f));
+    for (int64_t ib = ib_start; ib < ib_end; ++ib) {
+        quantize_act32_block_fused_avx2(src + ib * 32, s0, s1, s2, s3, vnorm, out + ib);
+    }
+#else
+    for (int64_t ib = ib_start; ib < ib_end; ++ib) {
         float rot[32];
         rht_forward(src + ib * 32, rot, signs);
         quantize_act32_block(rot, out + ib);
     }
+#endif
+}
+
+static void quantize_act32_row_signs(const float * src, void * dst, int64_t k, const float signs[32]) {
+    quantize_act32_blocks_signs(src, (act32 *) dst, 0, k / 32, signs);
 }
 
 size_t act32_row_size(int64_t k) {
@@ -346,6 +405,15 @@ void quantize_act32_mat4(enum ggml_type type, const float * src, void * dst, int
     for (int r = 0; r < 4; ++r) {
         quantize_act32_row_signs(src + (int64_t) r * k, (char *) dst + (size_t) r * rs, k, signs);
     }
+}
+
+void quantize_act32_blocks(enum ggml_type type, const float * src, void * dst, int64_t ib_start, int64_t ib_end) {
+    if (!src || !dst || ib_start >= ib_end) {
+        return;
+    }
+    float signs[32];
+    get_signs(type, signs);
+    quantize_act32_blocks_signs(src, (act32 *) dst, ib_start, ib_end, signs);
 }
 
 size_t act_q8k_rq6_row_size(int64_t k) {
@@ -440,14 +508,81 @@ void quantize_q8rot_mat4(const float * src, void * dst, int64_t k) {
     }
 }
 
+void quantize_q8rot_blocks(const float * src, void * dst, int64_t ib_start, int64_t ib_end) {
+    if (!src || !dst || ib_start >= ib_end) {
+        return;
+    }
+    quantize_row_q8_0_rot(src + ib_start * QK8_0,
+                          (char *) dst + (size_t) ib_start * sizeof(rq8_act_block),
+                          (ib_end - ib_start) * QK8_0);
+}
+
 // ---------------------------------------------------------------------------
-// Weight repack
+// Kompakt ağırlık yeniden paketleyicileri (kayıpsız düzen dönüşümü)
 // ---------------------------------------------------------------------------
 
-template <typename Tile, typename Block, typename Level>
-static void repack_rq234x8_tile(Tile & out, const Block * src, int64_t nblocks) {
+// RQ2 kompakt karosu (672 B): her 32-K alt-grup 2x32B pakette (4 ardışık 4-K dilimi / bayt).
+static void repack_rq2x8_tile(block_rq2x8 & out, const block_rq2 * src, int64_t nblocks) {
     for (int r = 0; r < 8; ++r) {
-        const Block & b = src[r * nblocks];
+        const block_rq2 & b = src[r * nblocks];
+        read_d_dmin(&b, &out.d[r], &out.dmin[r]);
+
+        for (int g = 0; g < 8; ++g) {
+            uint8_t sc, mn;
+            get_scale_min_k4(g, b.scales, &sc, &mn);
+            out.sc[g][r] = sc;
+            out.mn[g][r] = mn;
+
+            for (int p = 0; p < 2; ++p) {
+                const int base = g * 32 + p * 16;
+                for (int i = 0; i < 4; ++i) {
+                    const uint8_t l0 = level_rq2::get(b, base +  0 + i);
+                    const uint8_t l1 = level_rq2::get(b, base +  4 + i);
+                    const uint8_t l2 = level_rq2::get(b, base +  8 + i);
+                    const uint8_t l3 = level_rq2::get(b, base + 12 + i);
+                    out.q2[g * 2 + p][r][i] = (uint8_t) (l0 | (l1 << 2) | (l2 << 4) | (l3 << 6));
+                }
+            }
+        }
+    }
+}
+
+// RQ3 kompakt bit-dilimli karo (928 B): qlo (düşük 2 bit) + qhi (dilim c -> bit c).
+static void repack_rq3x8_tile(block_rq3x8 & out, const block_rq3 * src, int64_t nblocks) {
+    for (int r = 0; r < 8; ++r) {
+        const block_rq3 & b = src[r * nblocks];
+        read_d_dmin(&b, &out.d[r], &out.dmin[r]);
+
+        for (int g = 0; g < 8; ++g) {
+            uint8_t sc, mn;
+            get_scale_min_k4(g, b.scales, &sc, &mn);
+            out.sc[g][r] = sc;
+            out.mn[g][r] = mn;
+
+            for (int i = 0; i < 4; ++i) {
+                uint8_t hmask = 0;
+                for (int p = 0; p < 2; ++p) {
+                    const int base = g * 32 + p * 16;
+                    const uint8_t v0 = level_rq3::get(b, base +  0 + i);
+                    const uint8_t v1 = level_rq3::get(b, base +  4 + i);
+                    const uint8_t v2 = level_rq3::get(b, base +  8 + i);
+                    const uint8_t v3 = level_rq3::get(b, base + 12 + i);
+                    out.qlo[g][p][r][i] = (uint8_t) ((v0 & 3) | ((v1 & 3) << 2) | ((v2 & 3) << 4) | ((v3 & 3) << 6));
+                    hmask |= (uint8_t) (((v0 >> 2) & 1) << (p * 4 + 0));
+                    hmask |= (uint8_t) (((v1 >> 2) & 1) << (p * 4 + 1));
+                    hmask |= (uint8_t) (((v2 >> 2) & 1) << (p * 4 + 2));
+                    hmask |= (uint8_t) (((v3 >> 2) & 1) << (p * 4 + 3));
+                }
+                out.qhi[g][r][i] = hmask;
+            }
+        }
+    }
+}
+
+// RQ4 32B çift-dilimli karo (1184 B): qnib32[p] düşük nibble = dilim 2p, yüksek nibble = dilim 2p+1.
+static void repack_rq4x8_tile(block_rq4x8 & out, const block_rq4 * src, int64_t nblocks) {
+    for (int r = 0; r < 8; ++r) {
+        const block_rq4 & b = src[r * nblocks];
         read_d_dmin(&b, &out.d[r], &out.dmin[r]);
 
         for (int g = 0; g < 8; ++g) {
@@ -457,18 +592,18 @@ static void repack_rq234x8_tile(Tile & out, const Block * src, int64_t nblocks) 
             out.mn[g][r] = mn;
         }
 
-        for (int c = 0; c < 64; ++c) {
-            const int i = 4 * c;
-            const uint8_t l0 = Level::get(b, i + 0);
-            const uint8_t l1 = Level::get(b, i + 1);
-            const uint8_t l2 = Level::get(b, i + 2);
-            const uint8_t l3 = Level::get(b, i + 3);
-            out.qnib[c][r][0] = (uint8_t) (l0 | (l1 << 4));
-            out.qnib[c][r][1] = (uint8_t) (l2 | (l3 << 4));
+        for (int p = 0; p < 32; ++p) {
+            const int i0 = 8 * p;
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t lo = level_rq4::get(b, i0 + i);
+                const uint8_t hi = level_rq4::get(b, i0 + 4 + i);
+                out.qnib32[p][r][i] = (uint8_t) (lo | (hi << 4));
+            }
         }
     }
 }
 
+// RQ3P16 kompakt bit-dilimli karo (1056 B): 16 ölçek/taban + 32-K alt-grup başına qlo/qhi.
 static void repack_rq3p16x8_tile(block_rq3p16x8 & out, const block_rq3p16 * src, int64_t nblocks) {
     for (int r = 0; r < 8; ++r) {
         const block_rq3p16 & b = src[r * nblocks];
@@ -479,18 +614,28 @@ static void repack_rq3p16x8_tile(block_rq3p16x8 & out, const block_rq3p16 * src,
             out.mn[g][r] = rq3p16_get6(b.scales, 16 + g);
         }
 
-        for (int c = 0; c < 64; ++c) {
-            const int i = 4 * c;
-            const uint8_t l0 = level_rq3p16::get(b, i + 0);
-            const uint8_t l1 = level_rq3p16::get(b, i + 1);
-            const uint8_t l2 = level_rq3p16::get(b, i + 2);
-            const uint8_t l3 = level_rq3p16::get(b, i + 3);
-            out.qnib[c][r][0] = (uint8_t) (l0 | (l1 << 4));
-            out.qnib[c][r][1] = (uint8_t) (l2 | (l3 << 4));
+        for (int g = 0; g < 8; ++g) {
+            for (int i = 0; i < 4; ++i) {
+                uint8_t hmask = 0;
+                for (int p = 0; p < 2; ++p) {
+                    const int base = g * 32 + p * 16;
+                    const uint8_t v0 = level_rq3p16::get(b, base +  0 + i);
+                    const uint8_t v1 = level_rq3p16::get(b, base +  4 + i);
+                    const uint8_t v2 = level_rq3p16::get(b, base +  8 + i);
+                    const uint8_t v3 = level_rq3p16::get(b, base + 12 + i);
+                    out.qlo[g][p][r][i] = (uint8_t) ((v0 & 3) | ((v1 & 3) << 2) | ((v2 & 3) << 4) | ((v3 & 3) << 6));
+                    hmask |= (uint8_t) (((v0 >> 2) & 1) << (p * 4 + 0));
+                    hmask |= (uint8_t) (((v1 >> 2) & 1) << (p * 4 + 1));
+                    hmask |= (uint8_t) (((v2 >> 2) & 1) << (p * 4 + 2));
+                    hmask |= (uint8_t) (((v3 >> 2) & 1) << (p * 4 + 3));
+                }
+                out.qhi[g][r][i] = hmask;
+            }
         }
     }
 }
 
+// RQFP4 32B çift-dilimli karo (320 B): qnib32[p] düşük nibble = dilim 2p, yüksek nibble = dilim 2p+1.
 static void repack_rqfp4x8_tile(block_rqfp4x8 & out, const block_rqfp4 * src, int64_t nblocks) {
     for (int r = 0; r < 8; ++r) {
         const block_rqfp4 & b = src[r * nblocks];
@@ -499,14 +644,15 @@ static void repack_rqfp4x8_tile(block_rqfp4x8 & out, const block_rqfp4 * src, in
             memcpy(&out.dmin[h][r], &b.dmin[h], sizeof(uint16_t));
         }
 
-        for (int c = 0; c < 16; ++c) {
-            const int i = 4 * c;
-            const uint8_t l0 = (uint8_t) ((b.qs[(i + 0) >> 1] >> (((i + 0) & 1) * 4)) & 0xF);
-            const uint8_t l1 = (uint8_t) ((b.qs[(i + 1) >> 1] >> (((i + 1) & 1) * 4)) & 0xF);
-            const uint8_t l2 = (uint8_t) ((b.qs[(i + 2) >> 1] >> (((i + 2) & 1) * 4)) & 0xF);
-            const uint8_t l3 = (uint8_t) ((b.qs[(i + 3) >> 1] >> (((i + 3) & 1) * 4)) & 0xF);
-            out.qnib[c][r][0] = (uint8_t) (l0 | (l1 << 4));
-            out.qnib[c][r][1] = (uint8_t) (l2 | (l3 << 4));
+        for (int p = 0; p < 8; ++p) {
+            const int i0 = 8 * p;
+            for (int i = 0; i < 4; ++i) {
+                const int idx0 = i0 + i;
+                const int idx1 = i0 + 4 + i;
+                const uint8_t lo = (uint8_t) ((b.qs[idx0 >> 1] >> ((idx0 & 1) * 4)) & 0xF);
+                const uint8_t hi = (uint8_t) ((b.qs[idx1 >> 1] >> ((idx1 & 1) * 4)) & 0xF);
+                out.qnib32[p][r][i] = (uint8_t) (lo | (hi << 4));
+            }
         }
     }
 }
@@ -536,10 +682,16 @@ size_t alloc_size(const struct ggml_tensor * t) {
     size_t  tile_bytes = 0;
     switch (t->type) {
         case GGML_TYPE_RQ2:
+            block_k = QK_K;
+            tile_bytes = sizeof(block_rq2x8);
+            break;
         case GGML_TYPE_RQ3:
+            block_k = QK_K;
+            tile_bytes = sizeof(block_rq3x8);
+            break;
         case GGML_TYPE_RQ4:
             block_k = QK_K;
-            tile_bytes = sizeof(block_rq234x8);
+            tile_bytes = sizeof(block_rq4x8);
             break;
         case GGML_TYPE_RQ3P16:
             block_k = QK_RQP16;
@@ -578,12 +730,11 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
             if (k % QK_RQ2 != 0) return 1;
             const int64_t nb = k / QK_RQ2;
             const block_rq2 * s = (const block_rq2 *) src;
-            block_rq234x8 * d = (block_rq234x8 *) dst;
+            block_rq2x8 * d = (block_rq2x8 *) dst;
 #pragma omp parallel for schedule(static)
             for (int64_t rt = 0; rt < rowtiles; ++rt) {
                 for (int64_t kb = 0; kb < nb; ++kb) {
-                    repack_rq234x8_tile<block_rq234x8, block_rq2, level_rq2>(
-                        d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
+                    repack_rq2x8_tile(d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
                 }
             }
             return 0;
@@ -592,12 +743,11 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
             if (k % QK_RQ3 != 0) return 1;
             const int64_t nb = k / QK_RQ3;
             const block_rq3 * s = (const block_rq3 *) src;
-            block_rq234x8 * d = (block_rq234x8 *) dst;
+            block_rq3x8 * d = (block_rq3x8 *) dst;
 #pragma omp parallel for schedule(static)
             for (int64_t rt = 0; rt < rowtiles; ++rt) {
                 for (int64_t kb = 0; kb < nb; ++kb) {
-                    repack_rq234x8_tile<block_rq234x8, block_rq3, level_rq3>(
-                        d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
+                    repack_rq3x8_tile(d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
                 }
             }
             return 0;
@@ -606,12 +756,11 @@ int repack_tensor(enum ggml_type type, void * dst, const void * src, int64_t nro
             if (k % QK_RQ4 != 0) return 1;
             const int64_t nb = k / QK_RQ4;
             const block_rq4 * s = (const block_rq4 *) src;
-            block_rq234x8 * d = (block_rq234x8 *) dst;
+            block_rq4x8 * d = (block_rq4x8 *) dst;
 #pragma omp parallel for schedule(static)
             for (int64_t rt = 0; rt < rowtiles; ++rt) {
                 for (int64_t kb = 0; kb < nb; ++kb) {
-                    repack_rq234x8_tile<block_rq234x8, block_rq4, level_rq4>(
-                        d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
+                    repack_rq4x8_tile(d[rt * nb + kb], s + rt * 8 * nb + kb, nb);
                 }
             }
             return 0;
