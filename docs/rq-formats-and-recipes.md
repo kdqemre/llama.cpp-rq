@@ -1,6 +1,6 @@
 # RQ formats and recipes
 
-This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.6.5`**; latest merged upstream base: **`055a5ff6d`** (upstream `llama.cpp`, 2026-12-19).
+This document describes the shipped RQ tensor formats and the recommended preset maps. Runtime version: **`rq-v1.7.0`**; latest merged upstream base: **`055a5ff6d`** (upstream `llama.cpp`, 2026-12-19).
 
 ## Why rotation
 
@@ -84,6 +84,16 @@ llama-quantize --tensor-type 'blk\.[0-9]+\.(attn_qkv|attn_v|ffn_down)\.weight=q5
 ## imatrix and calibration
 
 RQ2/RQ3/RQ4/RQFP4 ignore the importance matrix: no rotated-domain weighting is implemented. `--imatrix` prints a warning and leaves RQ tensor payloads unchanged; non-RQ tensors in a mixed recipe still honor it. WHT-space imatrix was evaluated and rejected because it did not produce a zero-regression win.
+
+## Offline Col-1 Full-K LDLQ
+
+`tools/rq-ldlq/` provides an optional, format-preserving post-quantization optimizer for all seven native RQ formats (`RQ2`, `RQ3`, `RQ3P16`, `RQ4`, `RQFP4`, `RQ6`, `RQ8`) and all eight presets. It never changes GGUF layout, tensor types, metadata, file size, or runtime kernels; only targeted RQ payloads are re-encoded with exact full-`K` Hessian information.
+
+1. Quantize normally with `llama-quantize` (RTN base).
+2. Collect full-`K` Hessians with `llama-imatrix --rq-fullk-out <dir> [--rq-fullk-targets <file>]` (`RQ_FULLK_OUT` / `RQ_FULLK_TARGETS` environment variables are also accepted). Without `--rq-fullk-out`, `llama-imatrix` behavior and cost are unchanged.
+3. Re-encode with `python3 tools/rq-ldlq/col_ldlq_rq.py ... --fast-patch` and verify parity.
+
+Verified quality gains (mean KLD relative to the RTN base): `Qwen3.5-0.8B` achieves **-31.2% to -68.8%** across all eight RQ presets; `SmolLM3-3B` achieves **-27.1%** on `RQ2_K_L` and **-16.7%** on `RQ3_K_L`; `Bilge-gemma3-27B` `RQ3_K_L` (all 310 RQ targets, shared `K=5376` Hessians) achieves **-51.2%** main and **-56.9%** held-out mean KLD with **0** prompt losses and **~0%** speed parity impact. See [`tools/rq-ldlq/README.md`](../tools/rq-ldlq/README.md) for recipes and details.
 
 ## Build and CUDA notes
 

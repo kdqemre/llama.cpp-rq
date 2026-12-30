@@ -4,7 +4,7 @@
 
 [![License: MITNCS-1.0](https://img.shields.io/badge/license-MITNCS--1.0-orange.svg)](LICENSE)
 
-**Latest tag:** [`rq-v1.6.5`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.6.5) · **Upstream llama.cpp base:** `055a5ff6d`
+**Latest tag:** [`rq-v1.7.0`](https://github.com/kdqemre/llama.cpp-rq/tree/rq-v1.7.0) · **Upstream llama.cpp base:** `055a5ff6d`
 
 Rotated quantization for `llama.cpp`: every 32-weight sub-block is rotated by a signed Walsh–Hadamard transform before quantization, spreading outlier energy and reducing block error. The fork ships `RQ2`, `RQ3`, `RQ4`, **`RQ6`**, `RQFP4`, native `RQ8`, and the `RQ3P16_K_L` / `RQFP4_K_XL` presets.
 
@@ -51,7 +51,7 @@ cmake --build build-cpu --config Release -j \
 
 ```bash
 ./build/bin/llama-server --version
-# rq-version: rq-v1.6.5 (upstream base 055a5ff6d)
+# rq-version: rq-v1.7.0 (upstream base 055a5ff6d)
 ```
 
 ## Quantize and run
@@ -82,6 +82,17 @@ Custom per-tensor recipes use `--tensor-type` before the model paths. See [`docs
 - [`kdqemre/Qwen3.8-27B-RQ2_K_L-GGUF`](https://huggingface.co/kdqemre/Qwen3.8-27B-RQ2_K_L-GGUF) 12.5 GB for < 16 GB VRAMs
 
 
+## Offline Col-1 Full-K LDLQ quality optimization (`tools/rq-ldlq`)
+
+The optional offline optimizer improves quantization quality **without changing the GGUF format, tensor types, or runtime kernels**. It collects exact full-`K` input Hessians with `llama-imatrix --rq-fullk-out` and runs a GPU-accelerated (CPU fallback supported) column-1 LDLQ re-encoder for all seven native RQ formats (`RQ2`, `RQ3`, `RQ3P16`, `RQ4`, `RQFP4`, `RQ6`, `RQ8`; all eight presets including mixed `RQFP4_K_XL`).
+
+- **Format-preserving:** headers, metadata, tensor types, non-target tensors, file size, and speed paths stay unchanged; only targeted RQ payloads change.
+- **Verified quality gains (RTX 4090, held-out corpora, zero-imatrix RTN base):**
+  - `Qwen3.5-0.8B`: `RQ2_K_L` mean KLD **-68.8%**, `RQ3_K_L` **-47.1%**, `RQ4_K_L` **-38.3%**, `RQ3P16_K_L` **-43.2%**, `RQFP4` **-45.2%**, `RQFP4_K_XL` **-31.2%**, `RQ6_K_L` **-47.4%**, `RQ8` **-38.7%**.
+  - `SmolLM3-3B`: `RQ2_K_L` **-27.1%** mean KLD; `RQ3_K_L` **-16.7%** (score/tail gates pass).
+  - `Bilge-gemma3-27B` `RQ3_K_L` (310 targets, shared `K=5376` Hessians + `auto-aliases`): **-51.2%** main mean KLD, **-56.9%** held-out mean KLD, **0** lost prompts, **~0%** GPU/hybrid speed parity.
+- **Workflow, recipes, unit test, and 27B two-pass notes:** [`tools/rq-ldlq/README.md`](tools/rq-ldlq/README.md).
+
 ## Headline benchmarks
 
 All numbers are from an RTX 4090 24 GB. Speeds are **not comparable across power caps**; see the full provenance in [`docs/rq-benchmarks.md`](docs/rq-benchmarks.md).
@@ -100,7 +111,7 @@ Standard upstream `llama.cpp` cannot load RQ tensor/file types (`47–50`, `148`
 
 ```text
 version: 1.2.0-dev (build ..., commit ...)
-rq-version: rq-v1.6.1 (upstream base 055a5ff6d)
+rq-version: rq-v1.7.0 (upstream base 055a5ff6d)
 ```
 
 Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `LLAMA_FTYPE_MOSTLY_*` are separate namespaces; do not renumber either. See [`CHANGELOG.md`](CHANGELOG.md) for the compatibility policy.
@@ -108,7 +119,7 @@ Existing enum IDs are immutable across minor/patch releases. `GGML_TYPE_*` and `
 ## Validation status
 
 - CUDA kernels validated on RTX 4090 (`sm_89`); CPU build and RQ tests are exercised in CI-style local builds.
-- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.6.1`).
+- `rq-v1.0.0` was the first fork release line; Git tags use `rq-vMAJOR.MINOR.PATCH` (current release: `rq-v1.7.0`).
 - Pre-built binaries are not committed to Git. Release tags mark source snapshots; build from source unless a binary is attached to a release.
 
 ## Reporting issues

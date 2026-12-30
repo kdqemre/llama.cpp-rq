@@ -2,6 +2,32 @@
 
 All notable changes to the RQ fork are documented here. This project uses independent fork SemVer tags (`rq-vMAJOR.MINOR.PATCH`); the upstream `LLAMA_VERSION` remains separate.
 
+## [rq-v1.7.0] - 2026-12-30
+
+### Added
+
+- **`llama-imatrix` full-`K` Hessian collector (`tools/imatrix/rq_fullk.h`, `imatrix.cpp`, `tools/imatrix/CMakeLists.txt`):**
+  - Added `--rq-fullk-out DIR` and `--rq-fullk-targets FILE` (plus `RQ_FULLK_OUT` / `RQ_FULLK_TARGETS` environment fallbacks) to collect exact FP32 `H = X^T X` Gram matrices into `<tensor>.f32` and `metadata.tsv` using CUDA/cuBLAS (`cublasSgemm`, accumulated across chunks).
+  - When `--rq-fullk-out` is not supplied, the existing imatrix path is byte-identical and pays no extra collection cost.
+  - Fixed `filter_tensor_name()` to strip arbitrary backend/offload prefixes and suffixes (`CUDA0#blk...`, `s3#CUDA0#blk...#0`) instead of assuming a single prefix.
+- **Unified offline Col-1 full-`K` LDLQ package (`tools/rq-ldlq/`):**
+  - Added `rq_series_codec.py` (7/7 RQ formats: `RQ2`, `RQ3`, `RQ3P16`, `RQ4`, `RQFP4`, `RQ6`, `RQ8`), `rq_multi_codec.py` (legacy helpers and GGUF patch/parity), `blockfit_series.cpp` (`rq_blockfit` shared library reproducing reference `make_qkx2` / `make_qx` and series scale fitters), and `col_ldlq_rq.py` (GPU/CPU fallback, lazy-128 bit-exact Col-1 LDLQ, `col_plain` / `col_intra_act` / `col_global_act`, per-format damping, `--d-refit-sweeps`, `--fast-patch`, `--auto-aliases`, `--proxy-stats`, mandatory parity verification).
+  - Added `test_rq_ldlq_unit.py` (codec round-trip, C/Python dequant parity, identity parity, lazy vs pure equality, `d_refit` monotonicity across all 7 formats) and `tools/rq-ldlq/README.md`.
+  - Added `add_subdirectory(rq-ldlq)` to `tools/CMakeLists.txt` so `librq_blockfit.so` builds automatically into `build*/bin/`.
+- **Release documentation:** README and `docs/rq-formats-and-recipes.md` now document the `tools/rq-ldlq` workflow; bumped the `rq-v1.7.0` version string in `common/rq-version.h` and version examples.
+
+### Validation
+
+- `ctest -R 'test-rq|test-quantize-fns'`: **10/10 PASS**; CUDA (`sm_89`) build of `llama-quantize`, `llama-imatrix`, `llama-perplexity`, `llama-completion`, `llama-server`, and `rq_blockfit` succeeded.
+- `llama-server --version`: `rq-version: rq-v1.7.0 (upstream base 055a5ff6d)`.
+- `tools/rq-ldlq/test_rq_ldlq_unit.py`: **7/7 PASS** on `Qwen3.5-0.8B-BF16.gguf` (all 7 RQ formats; 0 codec/identity/lazy-pure/d_refit failures).
+- End-to-end `Qwen3.5-0.8B` `RQ3_K_L` smoke: `llama-quantize` -> 32-chunk `llama-imatrix --rq-fullk-out` -> `col_ldlq_rq.py --fast-patch` -> `llama-perplexity` confirmed parity PASS, ~30%+ mean KLD reduction, and unchanged no-flag imatrix behavior (no full-`K` files produced without `--rq-fullk-out`).
+- Verified offline Col-1 Full-K LDLQ results vs zero-imatrix RTN bases (negative = better):
+  - `Qwen3.5-0.8B` all 8 presets: mean KLD **-68.8%** (`RQ2_K_L`), **-47.1%** (`RQ3_K_L`), **-43.2%** (`RQ3P16_K_L`), **-38.3%** (`RQ4_K_L`), **-45.2%** (`RQFP4`), **-31.2%** (`RQFP4_K_XL`), **-47.4%** (`RQ6_K_L`), **-38.7%** (`RQ8`).
+  - `SmolLM3-3B`: `RQ2_K_L` **-27.1%** main / **-31.3%** held-out; `RQ3_K_L` **-16.7%** main / **-12.8%** held-out (score/tail gates pass).
+  - `Bilge-gemma3-27B` `RQ3_K_L` (310 targets, shared `K=5376` Hessians + `auto_aliases`): **-51.2%** main mean KLD, **-56.9% / -56.6%** held-out `b8/b512` mean KLD, 0 lost prompts, 0 red tails, **~0%** GPU/hybrid speed parity.
+  - Format/layout/runtime kernels are unchanged; file size is byte-equal to the base GGUF.
+
 ## [rq-v1.6.5] - 2026-12-26
 
 ### Added & Changed
