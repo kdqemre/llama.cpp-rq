@@ -10,7 +10,8 @@ More information is available in <https://github.com/ggml-org/llama.cpp/pull/486
     -m model.gguf -f some-text.txt [-o imatrix.gguf] [--output-format {gguf,dat}] [--no-ppl] \
     [--process-output] [--nextn] [--model-draft draft.gguf] [--chunk 123] [--save-frequency 0] \
     [--output-frequency 10] [--in-file imatrix-prev-0.gguf,imatrix-prev-1.gguf,...] \
-    [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [...]
+    [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] \
+    [--rq-fullk-out DIR] [--rq-fullk-targets FILE] [...]
 ```
 
 Here `-m | --model` with a model name and `-f | --file` with a file containing calibration data (such as e.g. `wiki.train.raw`) are mandatory.
@@ -33,6 +34,8 @@ The parameters in square brackets are optional and have the following meaning:
 * `--show-statistics` displays imatrix file's statistics.
 * `--dkl-probe` measures tensors' degrade-one delta-KL: the mean Kullback-Leibler (KL) divergence from the unmodified model's output when one tensor alone is quantized to `q2_K`, or to `q4_0` if its row length is not a multiple of 256.
 * `--probe-chunks N` number of chunks of the calibration file (`-f some-text.txt`) the probe scores for each tensor. Default is 2. Each chunk has `--ctx-size` tokens.
+* `--rq-fullk-out DIR` enables collection of exact full-`K x K` FP32 Gram matrices (`H = X^T X`) for RQ tensors into `DIR` (`<tensor>.f32` plus `metadata.tsv`) using CUDA/cuBLAS. When omitted, existing `llama-imatrix` behavior is byte-identical and pays no extra cost. `RQ_FULLK_OUT` is accepted as an environment fallback.
+* `--rq-fullk-targets FILE` optional newline-separated tensor-name allowlist for full-`K` collection (useful for shared-input aliases and two-pass 27B+ collection). `RQ_FULLK_TARGETS` is accepted as an environment fallback.
 
 For faster computation, make sure to use GPU offloading via the `-ngl | --n-gpu-layers` argument.
 
@@ -97,6 +100,16 @@ Recent versions of `llama-imatrix` store data in GGUF format by default. For the
 # add probes to an existing imatrix
 ./llama-imatrix -m ggml-model-f16.gguf -f calibration-data.txt --in-file imatrix.gguf --dkl-probe -o imatrix-probed.gguf -ngl 99
 ```
+
+## Full-K Hessian collection for Col-1 LDLQ
+
+```bash
+# Collect full-K input Hessians for all eligible RQ matrix tensors
+./llama-imatrix -m model-f16.gguf -f calibration.txt -ngl 99 -o /dev/null \
+  --rq-fullk-out fullk_dir --rq-fullk-targets targets.txt
+```
+
+The output directory can be consumed by `tools/rq-ldlq/col_ldlq_rq.py`. See [`../rq-ldlq/README.md`](../rq-ldlq/README.md) for the complete `RQ2`/`RQ3`/`RQ3P16`/`RQ4`/`RQFP4`/`RQ6`/`RQ8` workflow.
 
 ## Statistics
 Please note that if a value lacks statistical interpretability, **nan** will be shown instead.

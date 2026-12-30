@@ -8,6 +8,7 @@
 #include "log.h"
 #include "speculative.h"
 #include "../../src/llama-ext.h"
+#include "rq_fullk.h"
 
 #include <algorithm>
 #include <chrono>
@@ -36,7 +37,8 @@ static void print_usage(int, char ** argv) {
             "       -m model.gguf -f some-text.txt [-o imatrix.gguf] [--output-format {gguf,dat}] [--no-ppl] \\\n"
             "       [--process-output] [--nextn] [--model-draft draft.gguf] [--chunk 123] [--save-frequency 0] \\\n"
             "       [--output-frequency 10] [--in-file imatrix-prev-0.gguf,imatrix-prev-1.gguf,...] \\\n"
-            "       [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [...]\n" , argv[0]);
+            "       [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] \\\n"
+            "       [--rq-fullk-out DIR] [--rq-fullk-targets FILE] [...]\n" , argv[0]);
     LOG("\n");
 }
 
@@ -113,23 +115,32 @@ private:
     }
 };
 
-// remove any prefix and suffixes from the name
-// CUDA0#blk.0.attn_k.weight#0 => blk.0.attn_k.weight
+// CUDA0#blk.0.attn_k.weight#0 ve s3#CUDA0#blk.0.attn_k.weight#0 gibi
+// backend/offload öneklerini ve #0 sonekini temizler.
 static std::string filter_tensor_name(const char * name) {
-    std::string wname;
-    const char * p = strchr(name, '#');
-    if (p != NULL) {
-        p = p + 1;
-        const char * q = strchr(p, '#');
-        if (q != NULL) {
-            wname = std::string(p, q - p);
-        } else {
-            wname = p;
+    if (!name) return std::string();
+    std::string raw(name);
+    auto is_tensor_name = [](const std::string & p) {
+        return p.rfind("blk.", 0) == 0 || p.rfind("token_embd", 0) == 0 ||
+               p.rfind("output.", 0) == 0 || p.rfind("nextn.", 0) == 0;
+    };
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t pos = raw.find('#', start);
+        std::string part = raw.substr(start, pos == std::string::npos ? std::string::npos : pos - start);
+        if (is_tensor_name(part)) {
+            return part;
         }
-    } else {
-        wname = name;
+        if (pos == std::string::npos) break;
+        start = pos + 1;
     }
-    return wname;
+    // Tanınan bir tensör adı yoksa eski davranışı koru: ilk '#' sonrası, ikinci '#' öncesi.
+    size_t p = raw.find('#');
+    if (p != std::string::npos) {
+        size_t q = raw.find('#', p + 1);
+        return raw.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
+    }
+    return raw;
 }
 
 static void process_tensor_name(const std::string & input, std::string & layer, std::string & tensor) {
@@ -591,6 +602,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     // when ask is true, the scheduler wants to know if we are interested in data from this tensor
     // if we return true, a follow-up call will be made with ask=false in which we can do the actual collection
     if (ask) {
+        if (t->op == GGML_OP_MUL_MAT && rq_fullk_wants(wname)) { return true; }
         if (t->op == GGML_OP_MUL_MAT_ID) { return true; } // collect all indirect matrix multiplications
         if (t->op != GGML_OP_MUL_MAT) { return false; }
         // why are small batches ignored (<16 tokens)?
@@ -615,6 +627,11 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
+
+    if (t->op == GGML_OP_MUL_MAT && rq_fullk_wants(wname)) {
+        rq_fullk_observe(t, wname, data);
+        return true;
+    }
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
     // ref: https://github.com/ggml-org/llama.cpp/pull/6387
@@ -2371,6 +2388,52 @@ static bool show_statistics(const common_params & params) {
     return true;
 }
 
+// --rq-fullk-out / --rq-fullk-targets bayraklarını common_params_parse'ten
+// önce ayıklar; kalan argümanları değiştirmeden iletir.
+static bool parse_rq_fullk_cli(int argc, char ** argv,
+                               std::string & out_dir, std::string & targets_file,
+                               std::vector<std::string> & kept_args,
+                               std::vector<char *> & kept_argv) {
+    kept_args.clear();
+    kept_args.reserve((size_t) argc);
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (i == 0) {
+            kept_args.push_back(a);
+            continue;
+        }
+        auto match_opt = [&](const std::string & flag, std::string & dst) -> int {
+            if (a == flag) {
+                if (i + 1 >= argc) {
+                    LOG_ERR("%s: %s requires a value\n", __func__, flag.c_str());
+                    return -1;
+                }
+                dst = argv[++i];
+                return 1;
+            }
+            const std::string prefix = flag + "=";
+            if (a.rfind(prefix, 0) == 0) {
+                dst = a.substr(prefix.size());
+                return 1;
+            }
+            return 0;
+        };
+        int m = match_opt("--rq-fullk-out", out_dir);
+        if (m < 0) return false;
+        if (m > 0) continue;
+        m = match_opt("--rq-fullk-targets", targets_file);
+        if (m < 0) return false;
+        if (m > 0) continue;
+        kept_args.push_back(a);
+    }
+    kept_argv.clear();
+    kept_argv.reserve(kept_args.size());
+    for (auto & s : kept_args) {
+        kept_argv.push_back(s.data());
+    }
+    return true;
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -2383,7 +2446,16 @@ int main(int argc, char ** argv) {
 
     common_init();
 
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_IMATRIX, print_usage)) {
+    std::string rq_fullk_out;
+    std::string rq_fullk_targets;
+    std::vector<std::string> rq_kept_args;
+    std::vector<char *> rq_kept_argv;
+    if (!parse_rq_fullk_cli(argc, argv, rq_fullk_out, rq_fullk_targets, rq_kept_args, rq_kept_argv)) {
+        return 1;
+    }
+    rq_fullk::configure(rq_fullk_out, rq_fullk_targets);
+
+    if (!common_params_parse((int) rq_kept_argv.size(), rq_kept_argv.data(), params, LLAMA_EXAMPLE_IMATRIX, print_usage)) {
         return 1;
     }
 
@@ -2669,6 +2741,7 @@ int main(int argc, char ** argv) {
 
     // a failed probe still saves what was collected, without probe rows
     if (probe_ok || !probe_only) { g_collector.save_imatrix(); }
+    rq_fullk_finalize();
 
     LOG("\n");
     llama_perf_context_print(ctx);
